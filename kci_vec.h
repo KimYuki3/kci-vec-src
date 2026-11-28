@@ -40,7 +40,12 @@ KciVec *kci_vec_new(int dim, int M, int efc);
  * vector much longer or shorter than those (outside twice their spread of |x|^2) returns -1; build a new index for
  * it. A max_norm far above the real lengths wastes precision. Not for L2: kci_vec_add_i8 and
  * kci_vec_set_float_source (both return -1). kci_vec_dim returns dim, and kci_vec_get_float the vector as given.
- * Returns NULL on bad args (dim <= 0, max_norm < 0 or not finite) / OOM. */
+ * With max_norm 0 the index keeps its rows in a form of its own, chosen at the first build: no distance, answer or
+ * score of a search with the float pass changes, and kci_vec_get_float still gives the vector as given. "Longer or
+ * shorter" above is then counted from the centre of the vectors of that build. Such an index is saved under file
+ * marks of its own, which versions before 0.2.22 refuse. A search without the float pass (kci_vec_search,
+ * kci_vec_search_r, or an index that keeps no floats) can score a vector far longer than most of the others too
+ * small. Returns NULL on bad args (dim <= 0, max_norm < 0 or not finite) / OOM. */
 KciVec *kci_vec_new_l2(int dim, int M, int efc, float max_norm);
 int     kci_vec_is_l2(const KciVec *v);   /* 1 = made by kci_vec_new_l2 (or loaded from such a file) */
 /* An index by inner product (maximum inner product search) instead of cosine. Vectors keep their length; every
@@ -115,7 +120,9 @@ int             kci_vec_search_r(KciVecSearcher *s, const float *query,
                                  int k, int ef, uint64_t *out_ids, float *out_scores);
 
 /* Two-stage search: int8 HNSW shortlist of `rerank_n` candidates → full- precision float re-rank → top-k. Requires
- * kci_vec_keep_float. Returns -2 if no float store is present. */
+ * kci_vec_keep_float. Returns -2 if no float store is present. For ef >= 2k on the plain graph, a query that
+ * falls in a group of nearly equal vectors larger than ef is searched wider than the ef given (up to 16,384),
+ * and takes longer. */
 int             kci_vec_search_rerank(KciVecSearcher *s, const float *query,
                                       int k, int ef, int rerank_n,
                                       uint64_t *out_ids, float *out_scores);

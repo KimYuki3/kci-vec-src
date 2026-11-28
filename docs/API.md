@@ -241,6 +241,8 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # scores are inner products, la
 - The other functions work as with cosine.
 - `max_norm` (default 0) is the longest vector the index accepts. 0: taken from the vectors added before the first build.
   A longer vector inserted later is refused.
+- (since 0.2.22) A file or image saved from an `l2` index with `max_norm` 0 cannot be loaded by versions before 0.2.22.
+  Files written by earlier versions load as before.
 - For inner product use a larger `rerank` (400 or more).
 
 ---

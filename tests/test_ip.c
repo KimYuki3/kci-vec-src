@@ -165,7 +165,7 @@ int main(void){
       kci_vec_build_ivf(c,8,1); kci_vec_save(c,"_test_ip_cos.kv",NULL,0);
       kci_vec_build_ivf(l,8,1); kci_vec_save(l,"_test_ip_l2.kv",NULL,0);
       CHECK(file_magic("_test_ip_cos.kv",mg)==0 && strcmp(mg,"KCIVEC04")==0, "cosine magic %s", mg);
-      CHECK(file_magic("_test_ip_l2.kv",mg)==0 && strcmp(mg,"KCIVEC06")==0, "L2 magic %s", mg);
+      CHECK(file_magic("_test_ip_l2.kv",mg)==0 && strcmp(mg,"KCIVEC0A")==0, "L2 magic %s", mg);
       { KciVec *w=kci_vec_load("_test_ip_l2.kv",NULL,0); CHECK(w && kci_vec_metric(w)==1, "L2 file loads as L2"); if(w) kci_vec_free(w); }
       remove("_test_ip_cos.kv"); remove("_test_ip_l2.kv"); kci_vec_free(c); kci_vec_free(l); }
     run_dim(25, 0.5, 2); run_dim(32, 0.5, 2); run_dim(100, 0.5, 2);

@@ -91,8 +91,35 @@ static void order(int gn, int gs, int dim, float noise, int metric){
         for(int j=0;j<10;j++){ for(int i=0;i<m;i++) if(b[i]==top[j]){ he++; break; } for(int i=0;i<g;i++) if(a[i]==top[j]){ hg++; break; } } }
     double re = (double)he/(nq*10), rg = (double)hg/(nq*10);
     printf("order %s, %d x %d, dim %d: of the 10 nearest in double, brute force %.3f, graph at ef %d %.3f\n", name, gn, gs, dim, re, 4*gs, rg);
-    CHECK(re >= 0.90, "order %s: brute force %.3f of the 10 nearest in double", name, re);
+    CHECK(re >= 0.98, "order %s: brute force %.3f of the 10 nearest in double", name, re);
     CHECK(rg >= 0.88, "order %s: graph %.3f of the 10 nearest in double", name, rg);
+    kci_vec_searcher_free(s); kci_vec_free(v); free(Y); free(c); free(dd);
+}
+
+static void plateau(int metric){
+    const int gn = 20, gs = 3000, dim = 64, n = gn*gs, nq = 60; const float noise = 0.001f;
+    float *Y = malloc(sizeof(float)*(size_t)n*dim), *c = malloc(sizeof(float)*(size_t)gn*dim), qv[64]; double *dd = malloc(sizeof(double)*n);
+    const char *name = metric==0 ? "l2" : "cosine";
+    for(int g=0;g<gn;g++){ for(int d=0;d<dim;d++) c[g*dim+d] = rnd();
+        for(int i=0;i<gs;i++) for(int d=0;d<dim;d++) Y[((size_t)g*gs+i)*dim+d] = c[g*dim+d] + noise*rnd(); }
+    KciVec *v = metric==0 ? kci_vec_new_l2(dim, 16, 100, 0.0f) : kci_vec_new(dim, 16, 100);
+    kci_vec_keep_float(v, 1);
+    for(int i=0;i<n;i++) kci_vec_add(v, (uint64_t)i, Y + (size_t)i*dim);
+    CHECK(kci_vec_build(v, 8, NULL) == 0, "plateau %s: build", name);
+    KciVecSearcher *s = kci_vec_searcher_new(v); long hg = 0; uint64_t a[10], top[10];
+    for(int q=0;q<nq;q++){ const float *cc = c + (size_t)(q%gn)*dim;
+        for(int d=0;d<dim;d++) qv[d] = cc[d] + noise*rnd();
+        double qn = 0; for(int d=0;d<dim;d++) qn += (double)qv[d]*qv[d];
+        for(int i=0;i<n;i++){ const float *x = Y + (size_t)i*dim; double e = 0, xn = 0, dp = 0;
+            for(int d=0;d<dim;d++){ double t = (double)qv[d]-x[d]; e += t*t; xn += (double)x[d]*x[d]; dp += (double)qv[d]*x[d]; }
+            dd[i] = metric==0 ? e : 1.0 - dp/sqrt(qn*xn); }
+        for(int k=0;k<10;k++){ int bi = -1; for(int i=0;i<n;i++) if(dd[i] >= 0 && (bi < 0 || dd[i] < dd[bi])) bi = i;
+            top[k] = (uint64_t)bi; dd[bi] = -1; }
+        int g = kci_vec_search_rerank(s, qv, 10, 200, 200, a, NULL);
+        for(int j=0;j<10;j++) for(int i=0;i<g;i++) if(a[i]==top[j]){ hg++; break; } }
+    double rg = (double)hg/(nq*10);
+    printf("plateau %s, %d x %d: of the 10 nearest in double, the graph at ef 200 finds %.3f\n", name, gn, gs, rg);
+    CHECK(rg >= 0.90, "plateau %s: %.3f of the 10 nearest in double at ef 200", name, rg);
     kci_vec_searcher_free(s); kci_vec_free(v); free(Y); free(c); free(dd);
 }
 
@@ -103,7 +130,8 @@ int main(void){
     for(int q=0;q<NQ;q++) for(int d=0;d<D;d++) Q[q][d] = C[q*37%NC][d] + 0.02f*rnd();
     run(0, 1); run(0, 8); run(1, 1); run(1, 8);
     reach_short();
-    order(30, 300, 64, 0.001f, 0); order(30, 300, 64, 0.001f, 1); order(10, 300, 384, 0.001f, 1);
+    plateau(0); plateau(1);
+    order(30, 300, 64, 0.001f, 0); order(30, 300, 64, 0.001f, 1); order(10, 300, 384, 0.001f, 1); order(10, 300, 384, 0.001f, 0);
     for(int m=0;m<3;m++){ reach(60, 400, 64, 16, 0.002f, m, 8); reach(1, 30000, 128, 4, 2.0f, m, m ? 8 : 1); }
     free(X);
     printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);

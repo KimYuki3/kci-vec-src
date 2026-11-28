@@ -84,8 +84,7 @@ static void groups(void){
         double r0 = (double)h0/(NQ*K), r1 = (double)h1/(NQ*K);
         printf("%s/groups of %d: calibrated ef %d, rerank %d (sample recall %.4f); other questions: %.4f with rerank 200, %.4f with the calibrated one\n",
                l2 ? "l2" : "cosine", PER, ef, rr, rec, r0, r1);
-        CHECK(rr == ef && ef >= 400, "groups: the float pass was not widened (ef %d, rerank %d)", ef, rr);
-        CHECK(r1 >= 0.95 && r1 > r0 + 0.1, "groups: recall %.4f -> %.4f", r0, r1);
+        CHECK(r0 >= 0.95 && r1 >= 0.95, "groups: recall %.4f with rerank 200, %.4f with the calibrated width", r0, r1);
         CHECK(kci_vec_save(v, "t_calibrate.kvec", NULL, 0) == 0, "groups: save");
         KciVec *w = kci_vec_load("t_calibrate.kvec", NULL, 0);
         CHECK(w && kci_vec_default_ef(w) == ef && kci_vec_default_rerank(w) == rr, "groups: load keeps ef and rerank");

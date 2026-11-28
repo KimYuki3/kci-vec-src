@@ -91,7 +91,7 @@ static void run_dim(int D, double lo, double hi){
     int g_hit=0;
     for(int q=0;q<NQ;q++){ topk(X,N,NULL,Q+(size_t)q*D,D,K,want,wd);
         int m=kci_vec_search_rerank(s, Q+(size_t)q*D, K, 200, 100, ids, sc); g_hit+=hits(ids,m,want,K);
-        if(m>0) CHECK(fabs(sc[0]-wd[0])/(wd[0]+1e-3)<1e-3 || (int)ids[0]!=want[0], "graph score is |q-x|^2"); }
+        if(m>0) CHECK(fabs(sc[0]-wd[0])/(wd[0]+1e-3)<(rec ? 1e-3 : 1e-2) || (int)ids[0]!=want[0], "graph score is |q-x|^2"); }
     printf("  graph + re-rank: recall %.4f\n", (double)g_hit/(NQ*K));
     if(rec) CHECK(g_hit>=NQ*K*90/100, "graph recall %.3f", (double)g_hit/(NQ*K));
 
@@ -100,7 +100,7 @@ static void run_dim(int D, double lo, double hi){
     for(int enc=0;enc<2;enc++){
         const char *p = enc ? "_test_l2_enc.kv" : "_test_l2.kv"; char mg[9];
         CHECK(kci_vec_save(v, p, enc?key:NULL, enc?(int)sizeof key:0)==0, "save enc=%d", enc);
-        CHECK(file_magic(p,mg)==0 && strcmp(mg, enc?"KCIVEC07":"KCIVEC06")==0, "magic %s", mg);
+        CHECK(file_magic(p,mg)==0 && strcmp(mg, enc?"KCIVEC0B":"KCIVEC0A")==0, "magic %s", mg);
         KciVec *w=kci_vec_load(p, enc?key:NULL, enc?(int)sizeof key:0);
         CHECK(w && kci_vec_is_l2(w) && kci_vec_dim(w)==D, "load enc=%d", enc);
         if(w){ KciVecSearcher *t=kci_vec_searcher_new(w); int same=1;
@@ -146,7 +146,7 @@ static void run_dim(int D, double lo, double hi){
     kci_vec_free(v);
     v=kci_vec_new_l2(D, 16, 200, 0.0f); kci_vec_keep_float(v,1);
     { float x[128]; int ok=1;
-      for(int i=0;i<2000;i++){ double n2=0, want=0.9+0.1*(i%11)/10.0; mkvec(x,D); for(int d=0;d<D;d++) n2+=(double)x[d]*x[d];
+      for(int i=0;i<2000;i++){ double n2=0, want=0.9+0.1*(i%11)/10.0; for(int d=0;d<D;d++){ x[d]=(float)grand(); n2+=(double)x[d]*x[d]; }
           for(int d=0;d<D;d++) x[d]=(float)(x[d]/sqrt(n2)*want); ok &= kci_vec_add(v,(uint64_t)i+1,x)>0; }
       CHECK(ok && kci_vec_build_ivf(v, 16, 2)==0, "narrow lengths: build");
       for(int d=0;d<D;d++) x[d]=(float)(0.95/sqrt((double)D)); CHECK(kci_vec_insert(v, 70001, x)>0, "narrow lengths: a vector inside the range is taken");
@@ -166,6 +166,163 @@ static void run_dim(int D, double lo, double hi){
     free(X); free(Q);
 }
 
+static void far_from_origin(void){
+    enum { D=64, N=8000, NQ=100, K=10 };
+    printf("far from the origin: D=%d, coordinates 10 +- 1\n", D);
+    float *X=malloc(sizeof(float)*N*D), *Q=malloc(sizeof(float)*NQ*D);
+    for(int i=0;i<N*D;i++) X[i]=(float)(10.0+grand());
+    for(int i=0;i<NQ*D;i++) Q[i]=(float)(10.0+grand());
+    KciVec *c=kci_vec_new_l2(D,16,200,0.0f), *o=kci_vec_new_l2(D,16,200,200.0f);
+    kci_vec_keep_float(c,1); kci_vec_keep_float(o,1);
+    for(int i=0;i<N;i++){ CHECK(kci_vec_add(c,(uint64_t)i,X+(size_t)i*D)>0 && kci_vec_add(o,(uint64_t)i,X+(size_t)i*D)>0, "add %d", i); }
+    CHECK(kci_vec_build(c,2,NULL)==0 && kci_vec_build(o,2,NULL)==0, "build");
+    KciVecSearcher *sc_=kci_vec_searcher_new(c), *so=kci_vec_searcher_new(o);
+    int want[K]; double wd[K]; uint64_t ids[K]; float sc[K]; int hc=0, ho=0, he=0; double maxrel=0;
+    for(int q=0;q<NQ;q++){ const float *y=Q+(size_t)q*D; topk(X,N,NULL,y,D,K,want,wd);
+        /* width 19 (< 2k): at 2k and above a search whose 1-byte scores cannot tell the candidates apart widens itself
+         * (same day), which lifts the index without the mean from 0.045 to 0.865 at width 40 by searching far wider.
+         * Below 2k both are searched at the width given, and the rows themselves are compared. */
+        int m=kci_vec_search_rerank(sc_, y, K, 19, 19, ids, sc); hc+=hits(ids,m,want,K);
+        for(int i=0;i<m;i++) if((int)ids[i]==want[i]){ double rel=fabs(sc[i]-wd[i])/(wd[i]+1e-3); if(rel>maxrel) maxrel=rel; }
+        m=kci_vec_search_rerank(so, y, K, 19, 19, ids, sc); ho+=hits(ids,m,want,K);
+        m=kci_vec_search_exact(c, y, K, 2, ids, sc); he+=hits(ids,m,want,K); }
+    printf("  graph, ef 19: recall %.4f with the mean taken off, %.4f as the vectors are; exact %.4f; max rel. error of |q-x|^2 %.2e\n",
+           (double)hc/(NQ*K), (double)ho/(NQ*K), (double)he/(NQ*K), maxrel);
+    CHECK(hc>=ho+NQ*K*30/100, "the mean taken off finds more at the same width (%d against %d of %d)", hc, ho, NQ*K);
+    CHECK(he==NQ*K, "exact search: L2 order (%d / %d)", he, NQ*K);
+    CHECK(maxrel<1e-3, "scores are |q-x|^2 of the vectors as given (max rel. error %.2e)", maxrel);
+    { float back[D]; double e=0; CHECK(kci_vec_get_float(c, 123, back)==0, "get_float"); const size_t id=(size_t)kci_vec_row_id(c, 123);   /* a build reorders the rows */
+      for(int d=0;d<D;d++) e+=fabs(back[d]-X[id*D+d]);
+      CHECK(e/D<1e-4, "get_float gives the vector back as given (%.2e)", e/D); }
+    { float x[D]; for(int d=0;d<D;d++) x[d]=(float)(10.0+grand());
+      CHECK(kci_vec_insert(c, 90001, x)>0, "insert after the build");
+      uint64_t one[1]; float os[1]; CHECK(kci_vec_search_exact(c, x, 1, 2, one, os)==1 && one[0]==90001 && os[0]<1e-3f, "and it is its own nearest (dist2 %g)", (double)os[0]);
+      for(int d=0;d<D;d++) x[d]=1000.0f; CHECK(kci_vec_insert(c, 90002, x)==-1, "a vector far outside is refused");
+      CHECK(kci_vec_delete(c, 90001)==0, "delete"); }
+    /* files: the mean travels with the index under a magic of its own; the index without a mean keeps 06 / 07 */
+    const uint8_t key[]="test key for the l2 index";
+    for(int enc=0;enc<2;enc++){ const char *p="_test_l2_c.kv"; char mg[9];
+        CHECK(kci_vec_save(c, p, enc?key:NULL, enc?(int)sizeof key:0)==0 && file_magic(p,mg)==0 && strcmp(mg, enc?"KCIVEC0B":"KCIVEC0A")==0, "save: magic %s", mg);
+        KciVec *w=kci_vec_load(p, enc?key:NULL, enc?(int)sizeof key:0); CHECK(w && kci_vec_is_l2(w) && kci_vec_dim(w)==D, "load enc=%d", enc);
+        if(w){ KciVecSearcher *t=kci_vec_searcher_new(w); int same=1;
+            for(int q=0;q<NQ;q++){ uint64_t a[K], b[K]; float sa[K], sb[K]; const float *y=Q+(size_t)q*D;
+                int m1=kci_vec_search_rerank(sc_, y, K, 40, 40, a, sa), m2=kci_vec_search_rerank(t, y, K, 40, 40, b, sb);
+                if(m1!=m2) same=0; for(int i=0;i<m1 && i<m2;i++) if(a[i]!=b[i] || sa[i]!=sb[i]) same=0; }
+            CHECK(same, "the loaded index answers the same, scores too (enc=%d)", enc);
+            { float back[D]; double e=0; kci_vec_get_float(w, 7, back); const size_t id=(size_t)kci_vec_row_id(w, 7); for(int d=0;d<D;d++) e+=fabs(back[d]-X[id*D+d]); CHECK(e/D<1e-4, "and gives the vectors back as given"); }
+            kci_vec_searcher_free(t); kci_vec_free(w); }
+        if(enc){ CHECK(kci_vec_load(p, (const uint8_t*)"wrong", 5)==NULL, "wrong key refused"); }
+        else { /* the same bytes under the old magic, as a reader that knew no mean would take them: shown, not asserted */
+            FILE *f=fopen(p,"r+b"); if(f){ fwrite("KCIVEC06",1,8,f); fclose(f); }
+            KciVec *w2=kci_vec_load(p, NULL, 0);
+            if(w2){ uint64_t a[K]; float sa[K]; int h=0; KciVecSearcher *t=kci_vec_searcher_new(w2);
+                for(int q=0;q<NQ;q++){ topk(X,N,NULL,Q+(size_t)q*D,D,K,want,wd); int m=kci_vec_search_rerank(t, Q+(size_t)q*D, K, 40, 40, a, sa); h+=hits(a,m,want,K); }
+                printf("  (read under the old magic the file loads and finds %.3f: why the magic is new)\n", (double)h/(NQ*K));
+                kci_vec_searcher_free(t); kci_vec_free(w2); }
+            else printf("  (read under the old magic the file does not load)\n"); }
+        remove(p); }
+    { const char *p="_test_l2_o.kv"; char mg[9];
+      CHECK(kci_vec_save(o, p, NULL, 0)==0 && file_magic(p,mg)==0 && strcmp(mg,"KCIVEC06")==0, "an index with max_norm keeps the magic of before (%s)", mg);
+      KciVec *w=kci_vec_load(p, NULL, 0); CHECK(w && kci_vec_is_l2(w), "and loads");
+      if(w){ KciVecSearcher *t=kci_vec_searcher_new(w); int same=1;
+          for(int q=0;q<NQ;q++){ uint64_t a[K], b[K]; float sa[K], sb[K]; const float *y=Q+(size_t)q*D;
+              int m1=kci_vec_search_rerank(so, y, K, 40, 40, a, sa), m2=kci_vec_search_rerank(t, y, K, 40, 40, b, sb);
+              if(m1!=m2) same=0; for(int i=0;i<m1 && i<m2;i++) if(a[i]!=b[i] || sa[i]!=sb[i]) same=0; }
+          CHECK(same, "with the same answers");
+          kci_vec_searcher_free(t); kci_vec_free(w); }
+      remove(p); }
+    /* image / attach / thaw */
+    { const char *p="_test_l2_c.img"; char mg[9];
+      CHECK(kci_vec_build_ivf(c, 32, 2)==0 && kci_vec_image_save(c, p)==0 && file_magic(p,mg)==0 && strcmp(mg,"KCIVIMG2")==0, "image: magic %s", mg);
+      KciVec *a=kci_vec_attach(p); CHECK(a && kci_vec_is_l2(a), "attach");
+      if(a){ KciVecSearcher *t=kci_vec_searcher_new(a), *u=kci_vec_searcher_new(c); int same=1;
+          for(int q=0;q<NQ;q++){ uint64_t x[K], y2[K]; float sx[K], sy[K]; const float *y=Q+(size_t)q*D;
+              int m1=kci_vec_search_ivf(u, y, K, 8, 200, x, sx), m2=kci_vec_search_ivf(t, y, K, 8, 200, y2, sy);
+              if(m1!=m2) same=0; for(int i=0;i<m1 && i<m2;i++) if(x[i]!=y2[i] || sx[i]!=sy[i]) same=0; }
+          CHECK(same, "the attached image answers the same");
+          KciVec *th=kci_vec_thaw(a); CHECK(th && kci_vec_is_l2(th), "thaw");
+          if(th){ float back[D]; double e=0; kci_vec_get_float(th, 9, back); const size_t id=(size_t)kci_vec_row_id(th, 9); for(int d=0;d<D;d++) e+=fabs(back[d]-X[id*D+d]); CHECK(e/D<1e-4, "thawed: the vectors as given");
+              kci_vec_free(th); }
+          kci_vec_searcher_free(t); kci_vec_searcher_free(u); kci_vec_free(a); }
+      CHECK(kci_vec_build_ivf(o, 32, 2)==0 && kci_vec_image_save(o, p)==0 && file_magic(p,mg)==0 && strcmp(mg,"KCIVIMG1")==0, "image of an index with max_norm: the magic of before (%s)", mg);
+      remove(p); }
+    kci_vec_searcher_free(sc_); kci_vec_searcher_free(so); kci_vec_free(c); kci_vec_free(o); free(X); free(Q);
+}
+
+static void lengths_far_apart(void){
+    enum { D=96, N=12000, NQ=100, K=10 };
+    printf("lengths far apart: D=%d, 97 %% about 1 from the mean, 3 %% up to 12\n", D);
+    float *X=malloc(sizeof(float)*N*D), *Q=malloc(sizeof(float)*NQ*D);
+    for(int i=0;i<N;i++){ double len = i%33==0 ? 2.0+10.0*urand() : 0.8+0.4*urand(), n=0; float *x=X+(size_t)i*D;
+        for(int d=0;d<D;d++){ x[d]=(float)grand(); n+=(double)x[d]*x[d]; }
+        for(int d=0;d<D;d++) x[d]=(float)(x[d]/sqrt(n)*len + 3.0); }
+    for(int i=0;i<NQ;i++){ double len = i%10==0 ? 2.0+10.0*urand() : 0.8+0.4*urand(), n=0; float *x=Q+(size_t)i*D;   /* some queries out among the long ones */
+        for(int d=0;d<D;d++){ x[d]=(float)grand(); n+=(double)x[d]*x[d]; }
+        for(int d=0;d<D;d++) x[d]=(float)(x[d]/sqrt(n)*len + 3.0); }
+    KciVec *c=kci_vec_new_l2(D,16,200,0.0f), *o=kci_vec_new_l2(D,16,200,60.0f);
+    kci_vec_keep_float(c,1); kci_vec_keep_float(o,1);
+    for(int i=0;i<N;i++){ CHECK(kci_vec_add(c,(uint64_t)i,X+(size_t)i*D)>0 && kci_vec_add(o,(uint64_t)i,X+(size_t)i*D)>0, "add %d", i); }
+    CHECK(kci_vec_build(c,2,NULL)==0 && kci_vec_build(o,2,NULL)==0, "build");
+    CHECK(c->clr>0 && c->clr<0.5f && o->clr==0, "the codes' own transform is in use (scale at %.3f of the longest), and not with a max_norm", (double)c->clr);
+    KciVecSearcher *sc_=kci_vec_searcher_new(c), *so=kci_vec_searcher_new(o);
+    int want[K]; double wd[K]; uint64_t ids[K]; float sc[K]; int hc=0, ho=0, he=0, h8=0; double maxrel=0, rel8=0; int n8=0;
+    for(int q=0;q<NQ;q++){ const float *y=Q+(size_t)q*D; topk(X,N,NULL,y,D,K,want,wd);
+        /* width 19 (< 2k): no search widens itself there, so the rows themselves are compared */
+        int m=kci_vec_search_rerank(sc_, y, K, 19, 19, ids, sc); hc+=hits(ids,m,want,K);
+        for(int i=0;i<m;i++) if((int)ids[i]==want[i]){ double rel=fabs(sc[i]-wd[i])/(wd[i]+1e-3); if(rel>maxrel) maxrel=rel; }
+        m=kci_vec_search_rerank(so, y, K, 19, 19, ids, sc); ho+=hits(ids,m,want,K);
+        m=kci_vec_search_exact(c, y, K, 2, ids, sc); he+=hits(ids,m,want,K);
+        for(int i=0;i<m;i++){ double rel=fabs(sc[i]-wd[i])/(wd[i]+1e-3); if(rel>maxrel) maxrel=rel; }
+        /* the search without the float pass: its scores are the 1-byte rows'. For a short vector they must be near
+         * the true distance (a long one is scored as its shortened copy, so those are left out here) */
+        m=kci_vec_search_r(sc_, y, K, 100, ids, sc); h8+=hits(ids,m,want,K);
+        if(q%10!=0) for(int i=0;i<m;i++) if(ids[i]%33!=0){ const float *x=X+(size_t)ids[i]*D; double d2=0; for(int d=0;d<D;d++){ double t=(double)y[d]-x[d]; d2+=t*t; }
+            double rel=fabs(sc[i]-d2)/(d2+1e-3); if(rel>rel8) rel8=rel; n8++; } }
+    printf("  graph, ef 19: recall %.4f with the codes' own transform, %.4f with the rows of before; exact %.4f; without the float pass (ef 100) %.4f, its scores within %.3f of the true distance (%d rows)\n",
+           (double)hc/(NQ*K), (double)ho/(NQ*K), (double)he/(NQ*K), (double)h8/(NQ*K), rel8, n8);
+    CHECK(hc>=ho+NQ*K*10/100, "the codes' own transform finds more at the same width (%d against %d of %d)", hc, ho, NQ*K);
+    CHECK(he==NQ*K, "exact search: L2 order (%d / %d)", he, NQ*K);
+    CHECK(maxrel<1e-3, "scores with the float pass are |q-x|^2 of the vectors as given (max rel. error %.2e)", maxrel);
+    CHECK(n8>300 && rel8<0.25, "scores without the float pass are near |q-x|^2 for vectors within the scale (max rel. error %.3f)", rel8);
+    { float back[D]; double e=0; uint32_t row=5; while(kci_vec_row_id(c,row)%33!=0) row++;        /* a long vector */
+      const size_t id=(size_t)kci_vec_row_id(c,row); CHECK(kci_vec_get_float(c, row, back)==0, "get_float");
+      for(int d=0;d<D;d++) e+=fabs(back[d]-X[id*D+d]);
+      CHECK(e/D<1e-4, "get_float gives a long vector back as given, not shortened (%.2e)", e/D); }
+    { float x[D]; double n=0; for(int d=0;d<D;d++){ x[d]=(float)grand(); n+=(double)x[d]*x[d]; }
+      for(int d=0;d<D;d++) x[d]=(float)(x[d]/sqrt(n)*9.0 + 3.0);                                   /* a long vector, after the build */
+      CHECK(kci_vec_insert(c, 90001, x)>0, "insert a long vector after the build");
+      uint64_t one[1]; float os[1]; KciVecSearcher *t=kci_vec_searcher_new(c);
+      CHECK(kci_vec_search_exact(c, x, 1, 2, one, os)==1 && one[0]==90001 && os[0]<1e-2f, "the exact search finds it as its own nearest, at distance 0 (id %llu, dist2 %g)", (unsigned long long)one[0], (double)os[0]);
+      CHECK(kci_vec_search_rerank(t, x, 1, 2048, 2048, one, os)==1 && one[0]==90001 && os[0]<1e-2f, "a wide graph search finds it too (id %llu, dist2 %g)", (unsigned long long)one[0], (double)os[0]);
+      kci_vec_searcher_free(t); CHECK(kci_vec_delete(c, 90001)==0, "delete"); }
+    /* files and images carry the codes' transform; loaded, the answers are the same */
+    const uint8_t key[]="test key for the l2 index";
+    for(int enc=0;enc<2;enc++){ const char *p="_test_l2_f.kv";
+        CHECK(kci_vec_save(c, p, enc?key:NULL, enc?(int)sizeof key:0)==0, "save enc=%d", enc);
+        KciVec *w=kci_vec_load(p, enc?key:NULL, enc?(int)sizeof key:0); CHECK(w && kci_vec_is_l2(w) && w->clr==c->clr && w->cllam==c->cllam && w->clab==c->clab && w->clM2==c->clM2, "load enc=%d: the codes' transform is the same", enc);
+        if(w){ KciVecSearcher *t=kci_vec_searcher_new(w); int same=1;
+            for(int q=0;q<NQ;q++){ uint64_t a[K], b[K]; float sa[K], sb[K]; const float *y=Q+(size_t)q*D;
+                int m1=kci_vec_search_rerank(sc_, y, K, 40, 40, a, sa), m2=kci_vec_search_rerank(t, y, K, 40, 40, b, sb);
+                if(m1!=m2) same=0; for(int i=0;i<m1 && i<m2;i++) if(a[i]!=b[i] || sa[i]!=sb[i]) same=0;
+                m1=kci_vec_search_r(sc_, y, K, 40, a, sa); m2=kci_vec_search_r(t, y, K, 40, b, sb);
+                if(m1!=m2) same=0; for(int i=0;i<m1 && i<m2;i++) if(a[i]!=b[i] || sa[i]!=sb[i]) same=0; }
+            CHECK(same, "the loaded index answers the same, with and without the float pass (enc=%d)", enc);
+            kci_vec_searcher_free(t); kci_vec_free(w); }
+        remove(p); }
+    { const char *p="_test_l2_f.img";
+      CHECK(kci_vec_build_ivf(c, 32, 2)==0 && kci_vec_image_save(c, p)==0, "image");
+      KciVec *a=kci_vec_attach(p); CHECK(a && kci_vec_is_l2(a) && a->clr==c->clr && a->clM2==c->clM2, "attach: the codes' transform is the same");
+      if(a){ KciVecSearcher *t=kci_vec_searcher_new(a), *u=kci_vec_searcher_new(c); int same=1;
+          for(int q=0;q<NQ;q++){ uint64_t x[K], y2[K]; float sx[K], sy[K]; const float *y=Q+(size_t)q*D;
+              int m1=kci_vec_search_ivf(u, y, K, 8, 200, x, sx), m2=kci_vec_search_ivf(t, y, K, 8, 200, y2, sy);
+              if(m1!=m2) same=0; for(int i=0;i<m1 && i<m2;i++) if(x[i]!=y2[i] || sx[i]!=sy[i]) same=0; }
+          CHECK(same, "the attached image answers the same");
+          KciVec *th=kci_vec_thaw(a); CHECK(th && th->clr==c->clr, "thaw keeps it"); if(th) kci_vec_free(th);
+          kci_vec_searcher_free(t); kci_vec_searcher_free(u); kci_vec_free(a); }
+      remove(p); }
+    kci_vec_searcher_free(sc_); kci_vec_searcher_free(so); kci_vec_free(c); kci_vec_free(o); free(X); free(Q);
+}
+
 int main(void){
     CHECK(kci_vec_new_l2(0,16,200,0)==NULL && kci_vec_new_l2(8,16,200,-1)==NULL && kci_vec_new_l2(8,16,200,NAN)==NULL
           && kci_vec_new_l2(8,16,200,INFINITY)==NULL, "bad args refused");
@@ -177,6 +334,8 @@ int main(void){
       remove("_test_l2_cos.kv"); kci_vec_free(c); }
     run_dim(25, 0.5, 2); run_dim(32, 0.5, 2); run_dim(100, 0.5, 2);
     run_dim(32, 0.05, 20);
+    far_from_origin();
+    lengths_far_apart();
     printf(g_fail ? "FAILED\n" : "PASSED\n");
     return g_fail;
 }

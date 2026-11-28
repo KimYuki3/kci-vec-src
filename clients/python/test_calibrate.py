@@ -79,8 +79,7 @@ Xn = Xg / np.linalg.norm(Xg, axis=1, keepdims=True)
 gtg = [set(np.argsort(-(Xn @ q), kind="stable")[:K].tolist()) for q in Qg]
 rg = lambda **kw: sum(len(g & {i for i, _ in v.search(q, k=K, **kw)}) for q, g in zip(Qg, gtg)) / (K * len(Qg))
 r_wide, r_200 = rg(), rg(rerank_n=200)
-check("groups of 400: the calibration widens the float pass", v.default_rerank() == v.default_ef() > 200, f"(ef {v.default_ef()}, rerank {v.default_rerank()})")
-check("groups of 400: search() with nothing given uses it", r_wide >= 0.95 and r_wide > r_200 + 0.1, f"(rerank 200: {r_200:.4f}, default: {r_wide:.4f})")
+check("groups of 400: found with nothing given and with rerank 200", r_wide >= 0.95 and r_200 >= 0.95, f"(rerank 200: {r_200:.4f}, default: {r_wide:.4f}; ef {v.default_ef()}, rerank {v.default_rerank()})")
 
 v0 = KciVec(dim=64); v0.exact_cells = 0; v0.add_many(np.arange(20000, dtype=np.int64), X[:20000, :64].copy()); v0.build()
 check("exact_cells = 0: build() still calibrates", v0.default_ef() in (200, 400, 800, 1600) and v0.calibrated_recall is not None, f"(ef {v0.default_ef()})")
