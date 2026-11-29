@@ -10,7 +10,9 @@ ST="$OUT/stage"; rm -rf "$ST"; mkdir -p "$ST/kci_vec"
 cp "$ROOT"/clients/python/kci_vec/*.py "$ST/kci_vec/"
 cp "$ROOT"/clients/python/pyproject.toml "$ROOT"/clients/python/setup.py "$ROOT"/clients/python/README.md "$ROOT"/LICENSE "$ST/"
 # one ISA level: x86-64-v3 (AVX2, FMA, F16C, BMI2) + AES. -static: no MinGW runtime DLLs beside the wheel.
-F="-O3 -std=gnu11 -march=x86-64-v3 -maes -mprefer-vector-width=256 -shared -static -static-libgcc -s -I$ROOT"
+# -fno-ipa-bit-cp: built with it by MinGW gcc 16.1, the library put nearly equal vectors in a wrong order
+# (clients/python/test_near_equal.py fails); the same source is right on Linux and with this pass off.
+F="-O3 -fno-ipa-bit-cp -std=gnu11 -march=x86-64-v3 -maes -mprefer-vector-width=256 -shared -static -static-libgcc -s -I$ROOT"
 gcc $F -o "$ST/kci_vec/libkci_vec_avx2.dll" "$ROOT/kci_vec.c"
 gcc $F -o "$ST/kci_vec/libkci_sparse.dll" "$ROOT/kci_sparse.c"
 # the libraries must not need anything but Windows' own DLLs

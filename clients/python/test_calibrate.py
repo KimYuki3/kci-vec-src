@@ -10,6 +10,10 @@ def check(name, cond, extra=""):
     print(("ok   " if cond else "FAIL ") + name, extra)
     ok = ok and bool(cond)
 
+_init = KciVec.__init__
+def _init10(self, *a, **k):
+    _init(self, *a, **k); self.exact_cells = 10_000_000
+KciVec.__init__ = _init10
 N, D, K = 60000, 200, 10          # 12,000,000 numbers: above exact_cells; independent noise in 200 dims is hard for a graph
 rng = np.random.default_rng(9)
 X = rng.standard_normal((N, D)).astype(np.float32)

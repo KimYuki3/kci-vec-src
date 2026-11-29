@@ -37,6 +37,18 @@ static float *read_fvecs(const char *path, int *n, int *d){
     for(long long i=0;i<cnt;i++){ int dd; if(fread(&dd,4,1,f)!=1)break; if(fread(out+(size_t)i*dim,4,dim,f)!=(size_t)dim)break; }
     fclose(f); *n=(int)cnt; *d=dim; return out;
 }
+#include <math.h>
+static double row_dist(FILE *f, uint64_t id, int dim, const float *q, float *buf){
+    long long off=(long long)id*(4+(long long)dim*4)+4;
+#ifdef _WIN32
+    _fseeki64(f,off,SEEK_SET);
+#else
+    fseeko(f,(off_t)off,SEEK_SET);
+#endif
+    if(fread(buf,4,dim,f)!=(size_t)dim) return -1.0;
+    double ab=0,aa=0,bb=0; for(int j=0;j<dim;j++){ ab+=(double)q[j]*buf[j]; aa+=(double)q[j]*q[j]; bb+=(double)buf[j]*buf[j]; }
+    double c = (aa>0&&bb>0) ? ab/sqrt(aa*bb) : 0.0; double d2=2.0-2.0*c; return d2>0?sqrt(d2):0.0;
+}
 static double now(){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec/1e9; }
 
 #define K 10
@@ -126,6 +138,16 @@ int main(int argc,char**argv){
         printf("exact gt for %d queries in %.1fs\n", nq, now()-te); fflush(stdout);
     }
 
+    /* true distances of the gt rows: the 10th (the bar for "near") and the mean (the base of "loss") */
+    FILE *bf=NULL; double *t10=NULL,*tmean=NULL; float *rb=NULL;
+    if(gtf && (bf=fopen(fb,"rb"))){
+        t10=malloc(nq*sizeof(double)); tmean=malloc(nq*sizeof(double)); rb=malloc((size_t)dim*sizeof(float));
+        for(int i=0;i<nq && bf;i++){ double mx=0,sm=0;
+            for(int b=0;b<K;b++){ double d=row_dist(bf,gtf[(size_t)i*K+b],dim,query+(size_t)i*dim,rb);
+                if(d<0){ printf("WARN cannot read row %llu back, near/loss not printed\n",(unsigned long long)gtf[(size_t)i*K+b]); fclose(bf); bf=NULL; break; }
+                sm+=d; if(d>mx) mx=d; }
+            t10[i]=mx; tmean[i]=sm/K; }
+    }
     g_v=v; g_q=query; g_dim=dim;
     g_hres=malloc((size_t)nq*K*sizeof(uint64_t));
     g_hsc=malloc((size_t)nq*K*sizeof(float));
@@ -142,6 +164,12 @@ int main(int argc,char**argv){
                        if(g_hsc[(size_t)i*K+a]>=thr) tie++; }
             }
         }
+        long nearn=0, badq=0, lossq=0; double losssum=0;
+        if(bf){ for(int i=0;i<nq;i++){ double sm=0; int ok=1;
+                for(int a=0;a<K;a++){ double d=row_dist(bf,g_hres[(size_t)i*K+a],dim,query+(size_t)i*dim,rb);
+                    if(d<0){ ok=0; break; }                      /* fewer than K rows came back: not counted */
+                    sm+=d; if(d<=1.01*t10[i]) nearn++; }
+                if(ok && tmean[i]>0){ double l=sm/K/tmean[i]-1.0; losssum+=l; lossq++; if(l>0.01) badq++; } } }
         double qtT=run_threads(nq,T);
         if(gtf)
             printf("ef=%d recall@10(vsFloat)=%.2f%% QPS_1=%.0f QPS_%d=%.0f\n",
@@ -150,6 +178,9 @@ int main(int argc,char**argv){
             printf("ef=%d recall@10=%.2f%% tie-recall=%.2f%% QPS_1=%.0f QPS_%d=%.0f\n",
                    g_ef, 100.0*hit/((double)nq*K), 100.0*tie/((double)nq*K),
                    nq/qt1, T, nq/qtT);
+        if(bf && lossq>0)
+            printf("      near(1.01x)=%.2f%% loss=%.3f%% bad(loss>1%%)=%.2f%%\n",
+                   100.0*nearn/((double)nq*K), 100.0*losssum/lossq, 100.0*badq/(double)nq);
         fflush(stdout);
     }
 #ifndef _WIN32

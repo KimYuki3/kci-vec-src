@@ -67,11 +67,9 @@ void    kci_vec_free(KciVec *v);
 /* Reserve capacity for `n` vectors up front (avoids realloc churn). */
 int kci_vec_reserve(KciVec *v, uint32_t n);
 
-/* Append one vector. `id` is the caller's opaque key returned by searches.
- * _add takes float32 (length dim) and L2-normalizes + quantizes to int8.
- * _add_i8 takes a pre-quantized unit-norm int8 vector (length dim).
- * Returns the new vector count, or -1 on error. Adding invalidates any
- * previously built graph (call kci_vec_build again). */
+/* Append one vector. `id` is the caller's opaque key returned by searches. _add takes float32 (length dim) and
+ * L2-normalizes + quantizes to int8. _add_i8 takes a pre-quantized unit-norm int8 vector (length dim). Returns the
+ * new vector count, or -1 on error. Adding invalidates any previously built graph (call kci_vec_build again). */
 int64_t kci_vec_add(KciVec *v, uint64_t id, const float *vec);
 int64_t kci_vec_add_i8(KciVec *v, uint64_t id, const int8_t *vec);
 
@@ -127,8 +125,10 @@ int             kci_vec_search_rerank(KciVecSearcher *s, const float *query,
                                       int k, int ef, int rerank_n,
                                       uint64_t *out_ids, float *out_scores);
 
-/* Exact brute-force top-k (ground truth / small-N fallback), multithreaded.
- * Does not require a built graph. threads <= 0 = default. */
+/* Exact top-k (ground truth / small-N fallback / a search that must not miss a row), multithreaded. Does not
+ * require a built graph. threads <= 0 = default. With a built graph and the floats kept it costs less than a scan
+ * over the floats (4 bytes a row more memory, made at the first call) and returns the same answer
+ * (tests/test_sure.c). An index with no vectors: 0 results. */
 int kci_vec_search_exact(KciVec *v, const float *query, int k, int threads,
                          uint64_t *out_ids, float *out_scores);
 /* Brute force over the ids that pass filt (filt(id, ctx) != 0 keeps id; the filtered searches below take the same kind
@@ -456,6 +456,33 @@ int      kci_vec_is_built(const KciVec *v);
 /* 1 when the index holds the full float vectors (kci_vec_keep_float, and neither kci_vec_half_floats nor
  * kci_vec_search_only since): kci_vec_search_exact then ranks by the floats. 0 otherwise (it would rank by the int8 rows). */
 int      kci_vec_has_floats(const KciVec *v);
+/* 1 when kci_vec_search_exact takes its faster way on this index (floats kept, the graph built over every row,
+ * 4,096 rows or more); 0 when it scans the floats. The answer is the same either way. */
+int      kci_vec_exact_by_proof(const KciVec *v);
+/* Extra data that makes kci_vec_search_exact faster on vectors such as sentence embeddings. The answer does not
+ * change. m: its size in bytes a row (0 = dim / 4; 8 .. dim / 2, at most 1024; m < 0 drops the data). Memory: m + 8
+ * bytes a row. out_share (may be NULL): a number between 0 and 1 that tells how well the data suits it - about 0.8
+ * and up it helps, well below it does not. Needs what kci_vec_exact_by_proof needs. Dropped when rows are added,
+ * deleted or replaced (call it again). Not while searches run. Returns 0, -1 on a bad m, no floats / no graph, or
+ * no memory. kci_vec_save writes the data into the file (m + 8 bytes a row more) and kci_vec_load reads it back.
+ * Not with KCI_VEC_SAVE_NO_FLOAT and not in an image (kci_vec_image_save). Versions before 0.2.23 load such a file
+ * without the data. */
+int      kci_vec_exact_short(KciVec *v, int m, int threads, float *out_share);
+/* kci_vec_exact_short, kept only where it helps: when the number it reports is below min_share (0.8 is a good
+ * line) nothing is made, at a fraction of the work. Returns 0 made, 1 not made (the index has no such data then),
+ * -1 as kci_vec_exact_short. */
+int      kci_vec_exact_short_if(KciVec *v, int m, int threads, float min_share, float *out_share);
+/* With or without misses: the caller chooses. on = 1: kci_vec_search, kci_vec_search_r, kci_vec_search_rerank and
+ * kci_vec_search_filtered return what kci_vec_search_exact (_filtered) returns - no row is missed, whatever ef /
+ * rerank_n are given (they are not used) - and take longer; the time grows with the number of rows. on = 0, as an
+ * index is created or loaded: the searches of the index. threads: for the exact answer, 0 = all cores (one caller
+ * at a time), 1 when many threads search at once; with a filter always the calling thread only. The other searches
+ * (kci_vec_search_ivf, _learned, _voted...) are not changed. Not saved. Returns 0; -1 for an index without the
+ * floats (created with keep_float 0, search-only) - its exact score cannot be given. */
+int      kci_vec_set_exact(KciVec *v, int on, int threads);
+int      kci_vec_get_exact(const KciVec *v);
+/* The m of the data kci_vec_exact_short made, 0 when there is none. */
+int      kci_vec_exact_short_m(const KciVec *v);
 /* Choose the search width (ef) for this index from its own vectors, instead of one default for every kind of data.
  * `samples` stored vectors (0 = 128) are used as questions: their true neighbours by brute force, then the graph
  * search (kci_vec_search_rerank with rerank_n) at ef 200 / 400 / 800 / 1600. The smallest width that finds the share

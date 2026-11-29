@@ -195,6 +195,16 @@ def _bind(lib):
         s.kci_vec_unreached.restype = C.c_uint32;   s.kci_vec_unreached.argtypes = [C.c_void_p]
     if hasattr(s, "kci_vec_has_floats"):
         s.kci_vec_has_floats.restype = C.c_int;    s.kci_vec_has_floats.argtypes = [C.c_void_p]
+    if hasattr(s, "kci_vec_exact_by_proof"):
+        s.kci_vec_exact_by_proof.restype = C.c_int; s.kci_vec_exact_by_proof.argtypes = [C.c_void_p]
+    if hasattr(s, "kci_vec_exact_short"):
+        s.kci_vec_exact_short.restype = C.c_int
+        s.kci_vec_exact_short.argtypes = [C.c_void_p, C.c_int, C.c_int, C.POINTER(C.c_float)]
+    if hasattr(s, "kci_vec_exact_short_if"):
+        s.kci_vec_exact_short_if.restype = C.c_int
+        s.kci_vec_exact_short_if.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_float, C.POINTER(C.c_float)]
+    if hasattr(s, "kci_vec_exact_short_m"):
+        s.kci_vec_exact_short_m.restype = C.c_int;  s.kci_vec_exact_short_m.argtypes = [C.c_void_p]
     return s
 
 
@@ -204,6 +214,9 @@ def _lib():
     if _LIB is None:
         _LIB = _bind(C.CDLL(_find_lib()))
     return _LIB
+
+
+_EXACT_SMALL = 40_000_000
 
 
 def _f32(a):
@@ -252,7 +265,11 @@ def _id_bits(filt):
 
 
 class KciVec:
-    """One index."""
+    """One index. The floats cost 4 bytes a dimension on top of the 1 byte of the int8 row: give rerank=0 for the
+    small index (int8 only; no insert, no exact answers). With the floats (the default), search() with nothing else
+    given misses no row, at any size; the time grows with the number of rows (see search). exact_cells: None (the
+    default) = no limit; a number = only an index of at most that many numbers (count x dim) is answered that way
+    (10_000_000: as in 0.2.22); 0 = never."""
 
     def __init__(self, dim, M=16, efc=200, rerank=200, metric="cosine", max_norm=0.0, centre=False, _handle=None, dedup=False):
         self.lib = _lib()
@@ -301,7 +318,11 @@ class KciVec:
         self.qg_exact = False
         self.qg = False
         self.attached = False
-        self.exact_cells = 10_000_000  # search(): brute force on the floats while count x dim <= this
+        self.exact_cells = None        # search(): the exact answer at any size; a number: only while count x dim <= it; 0 = never
+        self.exact_threads = 0         # threads of that answer: 0 = one up to 40 M numbers, all cores above
+        self.exact_cells_floats = 10_000_000
+        self.auto_exact_short = 0.8    # build() / load() make the data of exact_short() where it helps; 0 = never
+        self.exact_short_share = None  # what the last build() / load() / exact_short() measured (see exact_short)
         self.calibrated_recall = None  # what the last calibrate() measured
         self.auto_ef = True            # build() measures the search width this data needs (see calibrate)
         self.filter_fill = True        # a filtered search that finds fewer than k answers is answered again by brute force
@@ -312,13 +333,19 @@ class KciVec:
     def reserve(self, n): self.lib.kci_vec_reserve(self._v, int(n))
 
     def add(self, id, vec):
-        _, p = _f32(np.reshape(vec, -1))
-        return self.lib.kci_vec_add(self._v, int(id), p)
+        a, p = _f32(np.reshape(vec, -1))
+        r = self.lib.kci_vec_add(self._v, int(id), p)
+        if r < 0 and not np.isfinite(a).all():
+            raise ValueError(f"add: the vector of id {id} has a NaN or an infinity")
+        return r
 
     def add_many(self, ids, mat):
         mat = np.ascontiguousarray(mat, dtype=np.float32)
         n, d = mat.shape
         assert d == self.dim, f"dim mismatch {d} != {self.dim}"
+        ok = np.isfinite(mat).all(axis=1)
+        if not ok.all():
+            raise ValueError(f"add_many: row {int(np.argmin(ok))} has a NaN or an infinity ({int((~ok).sum())} such rows); nothing was added")
         self.reserve(n + 1)
         base = mat.ctypes.data_as(C.c_void_p).value
         for i, vid in enumerate(ids):
@@ -338,12 +365,19 @@ class KciVec:
             warnings.warn("kci_vec: %d rows cannot be reached by the graph search after this build (search_exact still "
                           "finds them)" % self.lib.kci_vec_unreached(self._v), RuntimeWarning, stacklevel=2)
         if (rc == 0 and self.auto_ef and hasattr(self.lib, "kci_vec_calibrate") and self.rerank
-                and hasattr(self.lib, "kci_vec_has_floats") and self.lib.kci_vec_has_floats(self._v) == 1 and not self._small_exact()):
+                and hasattr(self.lib, "kci_vec_has_floats") and self.lib.kci_vec_has_floats(self._v) == 1
+                and (not self._small_exact() or self._cells() > _EXACT_SMALL)):
             ef, rec = self.calibrate(threads=threads)
             if rec < 0.98 - 0.01:
                 warnings.warn("kci_vec: at the widest search tried (ef %d) the index finds %.1f %% of the true 10 nearest of "
                               "its own vectors; search() will miss some. search_exact() is exact; a larger M at creation "
                               "or ef / rerank_n at search raise it." % (ef, 100.0 * rec), RuntimeWarning, stacklevel=2)
+        self.exact_short_share = None
+        if (rc == 0 and self.auto_exact_short and hasattr(self.lib, "kci_vec_exact_short_if") and self.dim >= 32
+                and self._small_exact() and self.lib.kci_vec_exact_by_proof(self._v) == 1):
+            share = C.c_float(0.0)
+            if self.lib.kci_vec_exact_short_if(self._v, 0, int(threads), float(self.auto_exact_short), C.byref(share)) >= 0:
+                self.exact_short_share = float(share.value)
         return secs.value
 
     def calibrate(self, k=10, target=0.98, samples=128, threads=0, queries=None):
@@ -632,23 +666,30 @@ class KciVec:
 
     def search(self, query, k=10, ef=None, nprobe=None, rerank_n=None, filter=None, method="auto"):
         """A selective filter needs a larger nprobe / rerank_n to find the best k matches.
-        Filters that allow few ids: given a set / array, when (allowed ids) x dim <= exact_cells the query is compared
+        Filters that allow few ids: given a set / array, when (allowed ids) x dim <= 10,000,000 the query is compared
         with every allowed vector, whatever the size of the index, and the answer is exact. With any filter, a search
         that finds fewer than k answers is answered again by brute force, so no allowed id is left out when fewer than
         k exist (a callable is then called once per vector). Both need the floats (rerank > 0).
-        Small indexes: while count x dim <= exact_cells and the floats are kept (rerank > 0), a search with method
-        'auto' compares the query with every vector (with a filter: every vector whose id passes) and the answer is
-        exact; ef / nprobe / rerank_n are not used then. method='graph' / 'lists' or exact_cells = 0 gives the index's
-        own search.
-        Larger indexes: when neither ef nor rerank_n is given, the width and the shortlist that build() measured for
-        this data are used (see calibrate)."""
+        Exact answers: when the index is built and keeps its floats (rerank > 0), a search with method 'auto' misses
+        no row (with a filter: no row whose id passes); ef / nprobe / rerank_n are not used then. The time grows with
+        the number of rows (above 10 M numbers this needs the graph to cover every vector, as it does after build()).
+        On an index of more than 40 M numbers (count x dim) all cores are used (exact_threads),
+        and the index's own search answers instead when ef / nprobe / rerank_n is given, a quantized graph or lists
+        are built, or the filter is a callable.
+        The index's own search at any size: method='graph' / 'lists', or exact_cells = 0. exact_cells = a number
+        limits the exact answer to indexes of at most that many numbers.
+        When the index's own search answers and neither ef nor rerank_n is given, the width and the shortlist that
+        build() measured for this data are used (see calibrate)."""
         k = int(k)
         if method == "auto" and self._small_exact() and (filter is None or hasattr(self.lib, "kci_vec_search_exact_filtered")):
-            return self.search_exact(query, k=k, threads=1, filter=filter)
+            big = self._cells() > _EXACT_SMALL
+            own = big and (ef is not None or nprobe is not None or rerank_n is not None or self.qg or self._lists or callable(filter))
+            if not own:
+                return self.search_exact(query, k=k, threads=self.exact_threads or (0 if big else 1), filter=filter)
         cb, ctx, m, _keep = self._filter(filter)
         if m == 0:
             return []
-        if (method == "auto" and m is not None and m * self.dim <= (self.exact_cells or 0) and self._exact_ok()
+        if (method == "auto" and m is not None and m * self.dim <= min(self._cells_limit(), self.exact_cells_floats) and self._exact_ok()
                 and hasattr(self.lib, "kci_vec_search_exact_filtered")):
             _, q = _f32(np.reshape(query, -1))
             n = self.lib.kci_vec_search_exact_filtered(self._v, q, k, 1, cb, ctx, self._ob, self._os)
@@ -671,13 +712,25 @@ class KciVec:
         return [(int(self._ob[i]), float(self._os[i])) for i in range(max(n, 0))]
 
     def _small_exact(self):
-        """True when search() should answer by brute force: built, full floats in the index, and count x dim within
+        """True when search() should answer exactly: built, full floats in the index, and count x dim within
         exact_cells."""
-        return self._exact_ok() and self.lib.kci_vec_count(self._v) * self.dim <= self.exact_cells
+        if not self._exact_ok():
+            return False
+        cells = self._cells(); lim = self._cells_limit()
+        if cells <= min(lim, self.exact_cells_floats):
+            return True
+        return (cells <= lim and hasattr(self.lib, "kci_vec_exact_by_proof")
+                and self.lib.kci_vec_exact_by_proof(self._v) == 1)
+
+    def _cells(self):
+        return self.lib.kci_vec_count(self._v) * self.dim
+
+    def _cells_limit(self):
+        return float("inf") if self.exact_cells is None else self.exact_cells
 
     def _exact_ok(self):
         """True when brute force gives this index's scores: exact_cells not 0, built, full floats kept."""
-        if not self.exact_cells or not hasattr(self.lib, "kci_vec_has_floats"):
+        if (self.exact_cells is not None and not self.exact_cells) or not hasattr(self.lib, "kci_vec_has_floats"):
             return False
         return self.lib.kci_vec_has_floats(self._v) == 1 and (self.lib.kci_vec_is_built(self._v) != 0 or self._lists)
 
@@ -789,9 +842,35 @@ class KciVec:
             raise RuntimeError("search_voted failed")
         return [(int(self._ob[i]), float(self._os[i])) for i in range(n)]
 
+    def exact_short(self, m=0, threads=0):
+        """Extra data that makes the exact answer (search_exact, and search() where it answers exactly) faster on
+        vectors such as sentence embeddings. The answer does not change. m: its size in bytes a vector (0 = dim / 4);
+        memory m + 8 bytes a vector. Returns a number between 0 and 1 that tells how well the data suits it: about 0.8
+        and up it helps, well below it does not (call exact_short(-1) to drop the data). Dropped by insert / delete
+        (call again). build() makes it by itself when that number is auto_exact_short (0.8) or more; save() writes it
+        into the file and load() brings it back, or makes it for a file that has none (exact_short_m tells: 0 =
+        none)."""
+        if not hasattr(self.lib, "kci_vec_exact_short"):
+            raise RuntimeError("this libkci_vec has no kci_vec_exact_short (older than 0.2.23); rebuild it")
+        share = C.c_float(0.0)
+        if self.lib.kci_vec_exact_short(self._v, int(m), int(threads), C.byref(share)) != 0:
+            raise RuntimeError("exact_short: needs a built graph with the floats kept, 4,096 vectors or more, 8 <= m <= dim / 2")
+        self.exact_short_share = float(share.value)
+        return float(share.value)
+
+    @property
+    def exact_short_m(self):
+        """The m of the data exact_short() made (bytes a vector); 0 when there is none."""
+        if not hasattr(self.lib, "kci_vec_exact_short_m"):
+            return 0
+        return int(self.lib.kci_vec_exact_short_m(self._v))
+
     def search_exact(self, query, k=10, threads=0, filter=None):
-        """Brute force (ground truth / tiny indexes). filter: as in search(); only the ids that pass are compared, so
-        the answer is the exact top-k under the filter (fewer than k when fewer ids pass)."""
+        """The exact answer: no row is missed (ground truth, or when a miss is not acceptable). On a built index with
+        the floats kept it costs less than comparing the query with every float vector and returns the same answer.
+        filter: as in search(); only the ids that pass are compared, so the answer is the exact top-k under the filter
+        (fewer than k when fewer ids pass). A callable filter is called from this thread only (threads is taken as 1
+        then)."""
         _, q = _f32(np.reshape(query, -1))
         cb, ctx, m, _keep = self._filter(filter)
         if m == 0:
@@ -808,6 +887,8 @@ class KciVec:
     def insert(self, id, vec):
         _, p = _f32(np.reshape(vec, -1))
         r = self.lib.kci_vec_insert(self._v, int(id), p)
+        if r < 0 and not np.isfinite(_).all():
+            raise ValueError(f"insert: the vector of id {id} has a NaN or an infinity")
         if r == -2:
             raise RuntimeError("insert requires rerank=… (retained floats)")
         if r < 0:
@@ -828,8 +909,11 @@ class KciVec:
         return self.lib.kci_vec_save(self._v, path.encode(), kp[0], kp[1]) == 0
 
     @classmethod
-    def load(cls, path, key=None, rerank=100):
-        """(see the header for this function)"""
+    def load(cls, path, key=None, rerank=100, exact_short=0.8):
+        """Wrong key, damaged or altered file -> RuntimeError. rerank: the default shortlist for search (the file does
+        not carry it). exact_short: a file without the data of exact_short() gets it here when it helps (the number
+        exact_short() returns is this much or more), as build() does; this can add seconds to the load, and save()
+        afterwards writes it into the file. 0: leave the index as the file has it."""
         lib = _lib()
         kp = (C.c_char_p(key), len(key)) if key else (None, 0)
         h = lib.kci_vec_load(path.encode(), kp[0], kp[1])
@@ -844,6 +928,12 @@ class KciVec:
             lib.kci_vec_searcher_free(s)
         except Exception:
             v._lists = False
+        v.auto_exact_short = exact_short
+        if (exact_short and hasattr(lib, "kci_vec_exact_short_if") and v.exact_short_m == 0 and v.dim >= 32
+                and v._small_exact() and lib.kci_vec_exact_by_proof(h) == 1):
+            share = C.c_float(0.0)
+            if lib.kci_vec_exact_short_if(h, 0, 0, float(exact_short), C.byref(share)) >= 0:
+                v.exact_short_share = float(share.value)
         return v
 
     def save_image(self, path):

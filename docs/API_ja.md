@@ -257,9 +257,11 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | `M`、`efc` | グラフを作るときの設定。1 点あたりのつながりの数と、作るときの探す幅。16 / 200 が無難な既定です |
 | `rerank` | 既定は 200。float のベクトルを持ち、検索のたびに上位 200 件の候補を正確に比べ直す。`build_lists`、`insert`、`compact` に必要。`rerank=0` にすると 1 バイトの行だけを持つ (メモリは 1 次元あたり 5 バイト → 1 バイト、取りこぼしは増える)。0.2.16 までの既定は 0 でした |
 
-小さな索引は総当たりで答えます。「件数 × 次元」が `exact_cells` (既定 1,000 万。1,024 次元で 1 万件、384 次元で 2.6 万件) 以下で、float のベクトルを持っている索引では、`search` は質問を全部のベクトルと比べ、答えは正確です (`ef`・`nprobe`・`rerank_n` は使われません)。`filter` をつけたときは、通る番号のベクトルだけと比べます (0.2.17 では、`filter` つきは索引の探し方のままでした)。`method="graph"` / `"lists"` を指定したときは索引の探し方のままです。`v.exact_cells = 0` で切れます。0.2.19 から、内積 (`metric="ip"`) の索引も対象です。
+何も指定しない `search` は、取りこぼしをしません (0.2.23 から、索引の大きさに関係なく。0.2.22 までは「件数 × 次元」が 1,000 万以下のときだけでした)。索引が作ってあり、float のベクトルを持っていれば、答えは正確な上位 `k` 件です (`ef`・`nprobe`・`rerank_n` は使われません)。`filter` をつけたときは、通る番号のベクトルの中での正確な上位 `k` 件です。そのぶん時間が掛かり、時間は件数に比例して増えます。8 コアのノート PC で、1,024 次元 20 万件なら 1 問およそ 3 ミリ秒、300 万件ならおよそ 34 ミリ秒でした (グラフは 0.5 ミリ秒と 4.6 ミリ秒で、本当の上位のいくつかを取りこぼします)。速さを選ぶには: `method="graph"` / `"lists"` で索引の探し方になります。`v.exact_cells = 0` で常に索引の探し方、`v.exact_cells = 10_000_000` で 0.2.22 と同じ動きです。「件数 × 次元」が 4,000 万を超える索引では、正確な答えに全コアを使います (`v.exact_threads` で数を決められます)。また、その大きさでは、`ef`・`nprobe`・`rerank_n` を渡したとき、量子化グラフや区分け方式を作ってあるとき、`filter` が関数のときは、索引の探し方で答えます (番号の集合・リスト・配列で渡した `filter` は正確に答えます)。float を持たない索引 (`rerank=0`) は今までどおりです。
 
-それより大きな索引は、自分に要る探す幅を測ります (0.2.19 から)。`build` の最後に、入っているベクトルの一部を質問にして総当たりの答えと比べ、`ef` 200 / 400 / 800 / 1600 のうち、本当の上位 10 件の 98 % を見つけられる一番狭い幅を `search` の既定にします (どれも届かなければ一番広い幅)。正確に比べ直す候補の数も、200 件で足りないときは一緒に決めます。そのため、何も指定しない `search` は、幅が要るデータでは広く (遅く) なり、要らないデータでは変わりません。結果は `save` / `load` で保たれます。一番広い設定でも 97 % に届かないとき、グラフの検索でたどり着けない行が残ったときは、`build` が警告を出します。測るのに使うのは入っているベクトルです。質問がそれと違う種類のとき (画像のベクトルを文章で探す、内積のデータの多く) は、質問をいくつか `calibrate(queries=...)` に渡してください。自分で渡した `ef` や `rerank_n` は、そのまま使われます。`build` の前に `v.auto_ef = False` とすると、測りません。
+文章の埋め込みのようなベクトルでは、`build` が、正確な答えを速くするためのデータを用意します (メモリは 1 件あたり `m` + 8 バイト増える。`m` = 次元 / 4)。先にデータが向いているかを測り、向いていなければ何も作りません。`save` はそのデータをファイルに書き、`load` は、それを持たないファイルに対して作ります (読み込みが数秒延びることがあります。`load(..., exact_short=0)` で作りません)。`build` の前に `v.auto_exact_short = 0` とすると作りません。`exact_short()` で自分で作ることもできます。
+
+索引の探し方は、自分に要る探す幅を測ります (0.2.19 から。`build` が測るのは「件数 × 次元」が 4,000 万を超える索引)。`build` の最後に、入っているベクトルの一部を質問にして総当たりの答えと比べ、`ef` 200 / 400 / 800 / 1600 のうち、本当の上位 10 件の 98 % を見つけられる一番狭い幅を `search` の既定にします (どれも届かなければ一番広い幅)。正確に比べ直す候補の数も、200 件で足りないときは一緒に決めます。そのため、何も指定しない `search` は、幅が要るデータでは広く (遅く) なり、要らないデータでは変わりません。結果は `save` / `load` で保たれます。一番広い設定でも 97 % に届かないとき、グラフの検索でたどり着けない行が残ったときは、`build` が警告を出します。測るのに使うのは入っているベクトルです。質問がそれと違う種類のとき (画像のベクトルを文章で探す、内積のデータの多く) は、質問をいくつか `calibrate(queries=...)` に渡してください。自分で渡した `ef` や `rerank_n` は、そのまま使われます。`build` の前に `v.auto_ef = False` とすると、測りません。
 | `metric` | `"cosine"`、`"l2"`、`"ip"` (内積) |
 | `max_norm` | `l2` と `ip` で、ベクトルの長さの上限。0 = 自動 |
 | `centre` | `ip` だけ。ベクトルの平均を引いてから索引に入れる。順位は変わらない |
@@ -281,7 +283,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | `build_qg(dims_per_code=1, threads=0, code_dims=0, gate_dims=0, residual=False)` | 量子化グラフを作る (`build` か `load` のあと)。`dims_per_code` は 1 = 細かい、2 = 大きさが半分。使うバイト数を返す。残りの 3 つは、次元の高いデータで索引を小さくするための設定 (下を参照) |
 | `build_lists(nlist=0, soar=0.0, threads=0, nprobe=None, ...)` | 区分け方式を作る。`nlist` 0 = 自動。`soar` 1.5 で、各ベクトルを 2 つ目のかたまりにも入れる。`nprobe` は探すときの既定値。残りの引数は 0 = 自動 |
 
-| `calibrate(k=10, target=0.98, samples=128, threads=0, queries=None)` | この索引に要る探す幅を測り、`search` の既定にする (上の説明。`exact_cells` を超える索引では `build` が呼ぶ)。`queries`: 入っているベクトルの代わりに使う、自分の質問 (8 個以上)。`(ef, 本当の上位 k 件のうち見つかった割合)` を返す。結果は `default_ef()`、`default_rerank()`、`calibrated_recall` で読める |
+| `calibrate(k=10, target=0.98, samples=128, threads=0, queries=None)` | この索引に要る探す幅を測り、`search` の既定にする (上の説明。「件数 × 次元」が 4,000 万を超える索引では `build` が呼ぶ)。`queries`: 入っているベクトルの代わりに使う、自分の質問 (8 個以上)。`(ef, 本当の上位 k 件のうち見つかった割合)` を返す。結果は `default_ef()`、`default_rerank()`、`calibrated_recall` で読める |
 | `judge(k=10, target=0.99, samples=4096, queries=None)` | (0.2.20 から) 質問ごとに探す幅を索引に決めさせる。呼んだあとは、`ef` を指定しない `search` が、少しで足りる質問には少ない手間で答える。`ef` を指定した検索は変わらない。`k`: 検索で求める件数 (2〜64)。`queries`: 入っているベクトルの代わりに使う、自分の質問 (200 個以上)。`(使うかどうか, 効き目)` を返す。使うかどうかが False のときは、この索引では効かないと測ったということで、`search` は元のまま。絞り込みなしのグラフの検索、`cosine` と `l2` が対象。保存されないので、`load` や `build` のあとは呼び直す。`judge(samples=0)` で止める |
 | `choose_method(k=10, target=0.98, queries=None, samples=1000, nlist=0, threads=0)` | (0.2.20 から) グラフと区分け方式のどちらがこのデータに合うかを測り、`method` を指定しない `search` がそれを使うようにする。区分け方式がまだ無ければ作り、見本を両方の方式で探して正確な答えと比べ、`target` (本当の上位 `k` 件のうち見つかる割合) に届く設定のうち速いほうを残す。`method` と、`graph`・`lists` それぞれの設定・見つかった割合・1 問あたりのミリ秒が入った dict を返す。時間はその機械・1 スレッドで測るので、ほかの仕事が動いていないときに呼ぶ。見本は、`queries` を渡さなければ入っているベクトル。自分の質問を渡したほうが、実際に近い結果になる。保存されないので、`load` のあとは呼び直す |
 
@@ -307,9 +309,10 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 
 | 関数 | |
 |---|---|
-| `search(query, k=10, ef=None, nprobe=None, rerank_n=None, filter=None, method="auto")` | 上位 `k` 件を `[(id, score)]` で返す。`method` は `"auto"` (区分け方式があればそれ、なければグラフ)、`"lists"`、`"graph"`。既定は `ef` = max(k, 100)、`nprobe` = 32、`rerank_n` = `rerank`。`k` は 4,096 まで |
+| `search(query, k=10, ef=None, nprobe=None, rerank_n=None, filter=None, method="auto")` | 上位 `k` 件を `[(id, score)]` で返す。`method` は `"auto"` (上の節のとおり正確な答え。そうでないときは、区分け方式があればそれ、なければグラフ)、`"lists"`、`"graph"`。索引の探し方の既定は、`ef` = 測った幅、なければ max(k, 100)。`nprobe` = 32、`rerank_n` = `rerank`。`k` は 4,096 まで |
 | `search_many(queries, k=10, **kw)` | 多くの質問を順に探す。`(ids, scores)` の配列を返す |
-| `search_exact(query, k=10, threads=0, filter=None)` | 総当たりで正確な答えを出す。recall の確かめや、ごく小さい索引に |
+| `search_exact(query, k=10, threads=0, filter=None)` | 正確な答えを出す (取りこぼしなし)。recall の確かめや、取りこぼしが許されないときに |
+| `exact_short(m=0, threads=0)` | 正確な答えを速くするデータを自分で作る (上の説明)。0 から 1 の数を返す。0.8 くらいから上なら、そのデータに向いている。`exact_short(-1)` で捨てる。持っているかどうかは `exact_short_m` で分かる (0 = 持っていない) |
 
 ### 変える・保存する・そのほか
 
@@ -435,7 +438,7 @@ kci_vec_free(v);
 | グラフ | `kci_vec_build`、`kci_vec_build_fast`、`kci_vec_search` (たまに探すとき)、`kci_vec_searcher_new` / `_free`、`kci_vec_search_r`、`kci_vec_search_rerank`、`kci_vec_search_filtered`、`kci_vec_searcher_set_eps`、`kci_vec_searcher_set_unique` |
 | 量子化グラフ | `kci_vec_build_qg`、`kci_vec_build_qg_ex`、`kci_vec_build_qg_gate`、`kci_vec_build_qg_res`、`kci_vec_qg_bytes`、`kci_vec_searcher_set_qg`、`kci_vec_searcher_set_qg_exact` |
 | 区分け方式 | `kci_vec_build_ivf`、`kci_vec_build_ivf_ex`、`kci_vec_build_ivf_p` (すべての設定)、`kci_vec_set_ivf_codes`、`kci_vec_set_ivf_training`、`kci_vec_search_ivf`、`kci_vec_search_ivf_filtered`、`kci_vec_searcher_set_probe_gap`、`kci_vec_searcher_set_rerank_int8` |
-| 総当たり | `kci_vec_search_exact`、`kci_vec_search_exact_filtered`、`kci_vec_filter_id_bits` |
+| 正確な答え | `kci_vec_search_exact`、`kci_vec_search_exact_filtered`、`kci_vec_filter_id_bits`、`kci_vec_set_exact` / `kci_vec_get_exact` (on にすると `kci_vec_search`・`_search_r`・`_search_rerank`・`_search_filtered` が正確な答えを返す。off (既定) は索引の探し方)、`kci_vec_exact_by_proof`、`kci_vec_exact_short`、`kci_vec_exact_short_if`、`kci_vec_exact_short_m` |
 | 探す幅 | `kci_vec_calibrate`、`kci_vec_calibrate_queries`、`kci_vec_default_ef`、`kci_vec_default_rerank`、`kci_vec_set_default_ef` (`kci_vec_search_rerank` / `kci_vec_search_filtered` は `ef` に 0 を渡すと測った幅を使う)、`kci_vec_judge`、`kci_vec_judge_queries`、`kci_vec_judged`、`kci_vec_judge_off`、`kci_vec_graph_recall`、`kci_vec_unreached`、`kci_vec_searcher_set_filter_fill` |
 | 変える | `kci_vec_insert`、`kci_vec_delete`、`kci_vec_forget` (そのベクトルの跡をすべて消す)、`kci_vec_compact`、`kci_vec_squeeze` |
 | float | `kci_vec_half_floats`、`kci_vec_float_mmap`、`kci_vec_set_float_source` (並べ直しのときに、自分の保管先から float を取ってくる)、`kci_vec_set_float`、`kci_vec_get_float`、`kci_vec_row_id` (その行のベクトルの id) |

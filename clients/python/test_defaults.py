@@ -75,6 +75,64 @@ v = KciVec(dim=D, metric="ip"); v.add_many(np.arange(N, dtype=np.int64), X); v.b
 gi = [np.argsort(-(X @ q), kind="stable")[:K].tolist() for q in Q]
 check("ip: a small index is answered by brute force, numpy's order", v._small_exact() and all(ids(v.search(q, k=K)) == g for q, g in zip(Q, gi)))
 
+N2, D2 = 60000, 200                          # 12 M numbers
+X2 = rng.normal(size=(N2, D2)).astype(np.float32); Q2 = rng.normal(size=(40, D2)).astype(np.float32)
+v = KciVec(dim=D2); v.add_many(np.arange(N2, dtype=np.int64), X2); v.build()
+g2 = truth(X2, Q2, "cosine", K)
+check("12 M numbers: answered exactly by default", v._small_exact() and v.lib.kci_vec_exact_by_proof(v._v) == 1
+      and [ids(v.search(q, k=K)) for q in Q2] == g2)
+check("12 M numbers: method='graph' still gives the graph's answer", [ids(v.search(q, k=K, method="graph")) for q in Q2] != g2)
+check("12 M numbers, no strong directions: build() made no short rows", v.exact_short_m == 0 and v.exact_short_share is not None
+      and v.exact_short_share < 0.8, f"(share {v.exact_short_share})")
+share = v.exact_short()                     # short rows first: the same answers
+check("12 M numbers: exact_short() keeps the answers", 0.0 < share <= 1.0 and [ids(v.search(q, k=K)) for q in Q2] == g2, f"(share {share:.3f})")
+import tempfile
+p2 = os.path.join(tempfile.mkdtemp(), "s.kvec"); m2 = v.exact_short_m; v.save(p2, key=b"k")
+w = KciVec.load(p2, key=b"k")
+check("12 M numbers: save / load keeps the short rows", m2 == D2 // 4 and w.exact_short_m == m2
+      and [ids(w.search(q, k=K)) for q in Q2] == g2, f"(m {m2}, loaded {w.exact_short_m})")
+del w; os.remove(p2)
+v.exact_short(-1)
+check("12 M numbers: exact_short(-1) drops them", v.exact_short_m == 0)
+v.exact_cells = 10_000_000
+check("12 M numbers: exact_cells = 10 M gives the graph as before", not v._small_exact())
+del v, X2
+N3, D3 = 60000, 256
+P3 = rng.normal(size=(32, D3)).astype(np.float32)
+X3 = (rng.normal(size=(N3, 32)).astype(np.float32) @ P3 + 0.05 * rng.normal(size=(N3, D3)).astype(np.float32))
+Q3 = (rng.normal(size=(40, 32)).astype(np.float32) @ P3 + 0.05 * rng.normal(size=(40, D3)).astype(np.float32))
+for metric in ("cosine", "l2"):
+    g3 = truth(X3, Q3, metric, K)
+    v = KciVec(dim=D3, metric=metric); v.add_many(np.arange(N3, dtype=np.int64), X3); v.build()
+    check(f"{metric}, few directions: build() made the short rows and the answers are exact", v.exact_short_m > 0
+          and v.exact_short_share >= 0.8 and [ids(v.search(q, k=K)) for q in Q3] == g3, f"(share {v.exact_short_share:.3f}, m {v.exact_short_m})")
+    v = KciVec(dim=D3, metric=metric); v.auto_exact_short = 0; v.add_many(np.arange(N3, dtype=np.int64), X3); v.build()
+    check(f"{metric}, few directions: auto_exact_short = 0 makes none", v.exact_short_m == 0 and [ids(v.search(q, k=K)) for q in Q3] == g3)
+    import tempfile
+    p3 = os.path.join(tempfile.mkdtemp(), "n.kvec"); v.save(p3, key=b"k")
+    w = KciVec.load(p3, key=b"k")
+    check(f"{metric}, few directions: load() of a file without short rows makes them", w.exact_short_m > 0 and w.exact_short_share >= 0.8
+          and [ids(w.search(q, k=K)) for q in Q3] == g3, f"(share {w.exact_short_share:.3f}, m {w.exact_short_m})")
+    w = KciVec.load(p3, key=b"k", exact_short=0)
+    check(f"{metric}, few directions: load(exact_short=0) leaves the index as the file has it", w.exact_short_m == 0
+          and [ids(w.search(q, k=K)) for q in Q3] == g3)
+    del w; os.remove(p3)
+del v, X3
+N4, D4 = 110000, 384
+P4 = rng.normal(size=(48, D4)).astype(np.float32)
+X4 = (rng.normal(size=(N4, 48)).astype(np.float32) @ P4 + 0.3 * rng.normal(size=(N4, D4)).astype(np.float32))
+Q4 = (rng.normal(size=(30, 48)).astype(np.float32) @ P4 + 0.3 * rng.normal(size=(30, D4)).astype(np.float32))
+g4 = truth(X4, Q4, "cosine", K)
+v = KciVec(dim=D4); v.add_many(np.arange(N4, dtype=np.int64), X4); v.build()
+check("42 M numbers: answered exactly by default", v.exact_cells is None and v._small_exact()
+      and [ids(v.search(q, k=K)) for q in Q4] == g4, f"(short rows m {v.exact_short_m}, share {v.exact_short_share})")
+check("42 M numbers: build() still calibrated the graph's width", v.calibrated_recall is not None, f"(ef {v.default_ef()})")
+ge = [ids(v.search(q, k=K, ef=10)) for q in Q4]
+check("42 M numbers: an ef given is answered by the graph", ge == [ids(v.search(q, k=K, ef=10, method='graph')) for q in Q4] and ge != g4)
+v.exact_cells = 40_000_000
+check("42 M numbers: exact_cells = 40 M gives the graph as before", not v._small_exact())
+del v, X4
+
 # a saved small index: load() finds the floats in the file and answers exactly too
 import tempfile
 v = KciVec(dim=D); v.add_many(np.arange(N, dtype=np.int64), X); v.build()

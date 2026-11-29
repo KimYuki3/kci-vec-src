@@ -50,6 +50,13 @@ def main():
         hit = sum(len(set(pred[i]) & set(gt[i])) for i in range(nq))
         return 100.0 * hit / (nq * K)
 
+    def dist(i, ids): return np.sqrt(np.maximum(2.0 - 2.0 * (train[ids].astype(np.float64) @ test[i].astype(np.float64)), 0.0))
+    td = np.array([dist(i, gt[i]) for i in range(nq)]); t10 = td.max(1); tmean = td.mean(1)
+    def cost(pred):  # -> (near %, loss %, bad %)
+        d = np.array([dist(i, np.asarray(pred[i], dtype=np.int64)) for i in range(nq)])
+        loss = d.mean(1) / np.maximum(tmean, 1e-30) - 1.0
+        return (100.0 * (d <= 1.01 * t10[:, None]).mean(), 100.0 * loss.mean(), 100.0 * (loss > 0.01).mean())
+
     rows = []
 
     # ---- hnswlib (float HNSW) ----
@@ -61,7 +68,7 @@ def main():
         for ef in EFS:
             h.set_ef(max(ef, K))
             t=time.time(); lab,_=h.knn_query(test, k=K, num_threads=T); qt=time.time()-t
-            rows.append(("hnswlib(float)", ef, recall(lab), nq/qt, hb))
+            rows.append(("hnswlib(float)", ef, recall(lab), nq/qt, hb) + cost(lab))
         print(f"hnswlib build {hb:.1f}s")
     except Exception as e:
         print("hnswlib FAILED:", e)
@@ -76,23 +83,24 @@ def main():
         for ef in EFS:
             idx.hnsw.efSearch = max(ef, K)
             t=time.time(); _,lab=idx.search(test, K); qt=time.time()-t
-            rows.append(("faiss-SQ8(int8)", ef, recall(lab), nq/qt, fb))
+            rows.append(("faiss-SQ8(int8)", ef, recall(lab), nq/qt, fb) + cost(lab))
         print(f"faiss build {fb:.1f}s")
     except Exception as e:
         print("faiss FAILED:", e)
 
-    print("\n| engine | ef | recall@10 | QPS(%dT) | build s |" % T)
-    print("|---|---|---|---|---|")
-    for nm, ef, rc, qps, bt in rows:
-        print(f"| {nm} | {ef} | {rc:.2f}% | {qps:.0f} | {bt:.1f} |")
+    print("\n| engine | ef | recall@10 | near (1.01x) | loss | bad queries | QPS(%dT) | build s |" % T)
+    print("|---|---|---|---|---|---|---|---|")
+    for nm, ef, rc, qps, bt, nr, ls, bd in rows:
+        print(f"| {nm} | {ef} | {rc:.2f}% | {nr:.2f}% | {ls:.3f}% | {bd:.2f}% | {qps:.0f} | {bt:.1f} |")
 
     rep = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ann_benchmark.md")
     with open(rep, "w", encoding="utf-8") as f:
         f.write(f"# ANN bench — {os.path.basename(h5)} (angular/cosine, dataset GT)\n\n")
         f.write(f"- N={N} dim={dim} nq={nq} · M={M} efc={efc} · {T} threads · recall@10 vs dataset brute-force GT\n\n")
-        f.write(f"| engine | ef | recall@10 | QPS({T}T) | build s |\n|---|---|---|---|---|\n")
-        for nm, ef, rc, qps, bt in rows:
-            f.write(f"| {nm} | {ef} | {rc:.2f}% | {qps:.0f} | {bt:.1f} |\n")
+        f.write("- near: returned rows within 1.01 x the true 10th distance · loss: mean distance of the returned 10 over the true 10, minus 1 · bad queries: loss over 1 %\n\n")
+        f.write(f"| engine | ef | recall@10 | near (1.01x) | loss | bad queries | QPS({T}T) | build s |\n|---|---|---|---|---|---|---|---|\n")
+        for nm, ef, rc, qps, bt, nr, ls, bd in rows:
+            f.write(f"| {nm} | {ef} | {rc:.2f}% | {nr:.2f}% | {ls:.3f}% | {bd:.2f}% | {qps:.0f} | {bt:.1f} |\n")
         f.write("\nkci_vec (run separately, in-process C harness):\n\n")
         f.write(f"```\n./kvb tests/_ann {M} {efc} {nq} {T} tests/_ann/gt.u64\n```\n")
     print("\nreport ->", rep)
