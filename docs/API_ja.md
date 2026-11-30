@@ -312,6 +312,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | `search(query, k=10, ef=None, nprobe=None, rerank_n=None, filter=None, method="auto")` | 上位 `k` 件を `[(id, score)]` で返す。`method` は `"auto"` (上の節のとおり正確な答え。そうでないときは、区分け方式があればそれ、なければグラフ)、`"lists"`、`"graph"`。索引の探し方の既定は、`ef` = 測った幅、なければ max(k, 100)。`nprobe` = 32、`rerank_n` = `rerank`。`k` は 4,096 まで |
 | `search_many(queries, k=10, **kw)` | 多くの質問を順に探す。`(ids, scores)` の配列を返す |
 | `search_exact(query, k=10, threads=0, filter=None)` | 正確な答えを出す (取りこぼしなし)。recall の確かめや、取りこぼしが許されないときに |
+| `score_exact(query, vectors)` | (0.2.25) 索引に入っていないベクトルに、`search_exact` が付けるはずの点数を付ける。索引の中にあるベクトルを渡すと、`search_exact` が返す点数とまったく同じになる。ほかに置いてあるベクトルを答えに合わせるときに。float を残した索引で使える |
 | `exact_short(m=0, threads=0)` | 正確な答えを速くするデータを自分で作る (上の説明)。0 から 1 の数を返す。0.8 くらいから上なら、そのデータに向いている。`exact_short(-1)` で捨てる。持っているかどうかは `exact_short_m` で分かる (0 = 持っていない) |
 
 ### 変える・保存する・そのほか
@@ -438,7 +439,7 @@ kci_vec_free(v);
 | グラフ | `kci_vec_build`、`kci_vec_build_fast`、`kci_vec_search` (たまに探すとき)、`kci_vec_searcher_new` / `_free`、`kci_vec_search_r`、`kci_vec_search_rerank`、`kci_vec_search_filtered`、`kci_vec_searcher_set_eps`、`kci_vec_searcher_set_unique` |
 | 量子化グラフ | `kci_vec_build_qg`、`kci_vec_build_qg_ex`、`kci_vec_build_qg_gate`、`kci_vec_build_qg_res`、`kci_vec_qg_bytes`、`kci_vec_searcher_set_qg`、`kci_vec_searcher_set_qg_exact` |
 | 区分け方式 | `kci_vec_build_ivf`、`kci_vec_build_ivf_ex`、`kci_vec_build_ivf_p` (すべての設定)、`kci_vec_set_ivf_codes`、`kci_vec_set_ivf_training`、`kci_vec_search_ivf`、`kci_vec_search_ivf_filtered`、`kci_vec_searcher_set_probe_gap`、`kci_vec_searcher_set_rerank_int8` |
-| 正確な答え | `kci_vec_search_exact`、`kci_vec_search_exact_filtered`、`kci_vec_filter_id_bits`、`kci_vec_set_exact` / `kci_vec_get_exact` (on にすると `kci_vec_search`・`_search_r`・`_search_rerank`・`_search_filtered`、0.2.24 からは `_search_ivf`・`_search_ivf_filtered`・`_search_learned`・`_search_voted`・`_search_voted_short` も正確な答えを返す。off (既定) は索引の探し方)、`kci_vec_exact_by_proof`、`kci_vec_exact_short`、`kci_vec_exact_short_if`、`kci_vec_exact_short_m` |
+| 正確な答え | `kci_vec_search_exact`、`kci_vec_search_exact_filtered`、`kci_vec_score_exact` (0.2.25)、`kci_vec_filter_id_bits`、`kci_vec_set_exact` / `kci_vec_get_exact` (on にすると `kci_vec_search`・`_search_r`・`_search_rerank`・`_search_filtered`、0.2.24 からは `_search_ivf`・`_search_ivf_filtered`・`_search_learned`・`_search_voted`・`_search_voted_short` も正確な答えを返す。off (既定) は索引の探し方)、`kci_vec_exact_by_proof`、`kci_vec_exact_short`、`kci_vec_exact_short_if`、`kci_vec_exact_short_m` |
 | 探す幅 | `kci_vec_calibrate`、`kci_vec_calibrate_queries`、`kci_vec_default_ef`、`kci_vec_default_rerank`、`kci_vec_set_default_ef` (`kci_vec_search_rerank` / `kci_vec_search_filtered` は `ef` に 0 を渡すと測った幅を使う)、`kci_vec_judge`、`kci_vec_judge_queries`、`kci_vec_judged`、`kci_vec_judge_off`、`kci_vec_graph_recall`、`kci_vec_unreached`、`kci_vec_searcher_set_filter_fill` |
 | 変える | `kci_vec_insert`、`kci_vec_delete`、`kci_vec_forget` (そのベクトルの跡をすべて消す)、`kci_vec_compact`、`kci_vec_squeeze` |
 | float | `kci_vec_half_floats`、`kci_vec_float_mmap`、`kci_vec_set_float_source` (並べ直しのときに、自分の保管先から float を取ってくる)、`kci_vec_set_float`、`kci_vec_get_float`、`kci_vec_row_id` (その行のベクトルの id) |

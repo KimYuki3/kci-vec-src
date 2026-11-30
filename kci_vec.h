@@ -138,6 +138,13 @@ int kci_vec_search_exact(KciVec *v, const float *query, int k, int threads,
 typedef int (*KciVecFilter)(uint64_t id, void *ctx);
 int kci_vec_search_exact_filtered(KciVec *v, const float *query, int k, int threads, KciVecFilter filt, void *ctx,
                                   uint64_t *out_ids, float *out_scores);
+/* The scores the exact search would give n vectors that are not in v (xs: n x dim floats, as for kci_vec_add): for
+ * merging rows kept elsewhere (added since the index was saved) with an answer of v. A vector that is stored in v
+ * and given here gets the same score as kci_vec_search_exact returns for it, so the two copies are a tie. Scores
+ * are as the searches give them (cosine, squared distance, inner product). A vector the index could not take (NaN,
+ * or longer than an L2 / inner-product index allows) gets NaN. Needs the floats (kci_vec_keep_float, not halves).
+ * Returns the number of NaN scores (0 normally), -1 on error. */
+int kci_vec_score_exact(KciVec *v, const float *query, const float *xs, int n, float *out_scores);
 /* A ready-made KciVecFilter for ids that are small numbers (row numbers): ctx points to a KciVecIdBits; id passes when
  * id < nbits and bit (id & 63) of bits[id >> 6] is set. Usable with every filtered search. */
 typedef struct { const uint64_t *bits; uint64_t nbits; } KciVecIdBits;

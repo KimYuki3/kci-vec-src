@@ -884,6 +884,25 @@ class KciVec:
         n = self.lib.kci_vec_search_exact(self._v, q, int(k), int(threads), self._ob, self._os)
         return [(int(self._ob[i]), float(self._os[i])) for i in range(max(n, 0))]
 
+    def score_exact(self, query, vectors):
+        """The scores search_exact() would give these vectors if they were in the index (one row per vector, as given to
+        add()): for merging vectors kept elsewhere with an answer of this index. A vector that is stored here gets the
+        same score as search_exact() returns for it, so the two copies tie. A vector the index could not take (NaN;
+        for l2 / ip, longer than it allows) gets NaN. Needs the floats (rerank=...)."""
+        if not hasattr(self.lib, "kci_vec_score_exact"):
+            raise RuntimeError("this libkci_vec has no kci_vec_score_exact (built before 2026-11-30); rebuild it")
+        self.lib.kci_vec_score_exact.restype = C.c_int
+        self.lib.kci_vec_score_exact.argtypes = [C.c_void_p, c_f32p, c_f32p, C.c_int, c_f32p]
+        _, q = _f32(np.reshape(query, -1))
+        X, xp = _f32(np.reshape(vectors, (-1, self.dim)))
+        out = np.empty(X.shape[0], dtype=np.float32)
+        if X.shape[0] == 0:
+            return out
+        r = self.lib.kci_vec_score_exact(self._v, q, xp, int(X.shape[0]), out.ctypes.data_as(c_f32p))
+        if r < 0:
+            raise RuntimeError("score_exact needs the floats (rerank=...) and a query without NaN")
+        return out
+
     # ---- incremental update (single-writer) ----
     def insert(self, id, vec):
         _, p = _f32(np.reshape(vec, -1))

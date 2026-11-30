@@ -171,6 +171,12 @@ SELECT (SELECT array_agg(id ORDER BY id) FROM kci_vec_search('t3l2', (SELECT v F
        (SELECT array_agg(id ORDER BY id) FROM kci_vec_search('t3ip', (SELECT v FROM t3 WHERE id = 11), 5, 16, 200))
      = (SELECT array_agg(id ORDER BY id) FROM (SELECT id FROM t3 ORDER BY v <#> (SELECT v FROM t3 WHERE id = 11), id LIMIT 5) x) AS ip_pending_same_as_exact,
        (SELECT id FROM kci_vec_search('t3ip', ARRAY[1,1,1,1,1,1,1,1]::real[], 1, 16, 200)) AS ip_top_is_the_long_one_90012;
+\echo '--- (2026-11-30) before the refresh: row 11 (in the image) and 90011 (waiting, the same vector) get one score, 11 first; all t'
+SELECT bool_and(c.same) AS waiting_copy_one_score_same_as_wanted, bool_and(c.ord) AS waiting_copy_in_id_order_same_as_wanted
+FROM (SELECT count(DISTINCT s.score) = 1 AND count(*) = 2 AS same, array_agg(s.id ORDER BY s.o) = ARRAY[11, 90011]::bigint[] AS ord
+      FROM (VALUES ('t3ip'), ('t3l2')) m(name),
+           LATERAL kci_vec_search(m.name, (SELECT v FROM t3 WHERE id = 11), 200, 0, 200) WITH ORDINALITY s(id, score, o)
+      WHERE s.id IN (11, 90011) GROUP BY m.name) c;
 SELECT kci_vec_refresh('t3l2') AS l2_rows, kci_vec_refresh('t3ip') AS ip_rows;
 SELECT name, pending, diffs FROM kci_vec_status() WHERE name LIKE 't3%' ORDER BY name;
 -- re-rank 1000 here: with one vector twice as long as the rest the first estimate is coarser (200 missed one of the 5)
@@ -199,6 +205,12 @@ SELECT bool_and((SELECT count(DISTINCT s.id) FROM kci_vec_search('t3l2', (SELECT
        sum(CASE WHEN (SELECT array_agg(id ORDER BY score, id) FROM kci_vec_search('t3l2', (SELECT v FROM t3 WHERE id = qi), 20, 1, 20))
      = (SELECT array_agg(id ORDER BY d, id) FROM (SELECT id, v <-> (SELECT v FROM t3 WHERE id = qi) AS d FROM t3 ORDER BY 2, 1 LIMIT 20) x) THEN 0 ELSE 1 END) AS l2_nprobe1_differs_of_30
 FROM generate_series(101, 3001, 100) qi;
+\echo '--- (2026-11-30) rows 11 and 90011 are one vector: one score, and 11 (the smaller id) first; all t'
+SELECT bool_and(c.same) AS copies_one_score_same_as_wanted, bool_and(c.ord) AS copies_in_id_order_same_as_wanted
+FROM (SELECT count(DISTINCT s.score) = 1 AND count(*) = 2 AS same, array_agg(s.id ORDER BY s.o) = ARRAY[11, 90011]::bigint[] AS ord
+      FROM (VALUES ('t3ip', 0), ('t3ip', 16), ('t3l2', 0), ('t3l2', 16)) m(name, np),
+           LATERAL kci_vec_search(m.name, (SELECT v FROM t3 WHERE id = 11), 50, m.np, 200) WITH ORDINALITY s(id, score, o)
+      WHERE s.id IN (11, 90011) GROUP BY m.name, m.np) c;
 \set ON_ERROR_STOP off
 SELECT kci_vec_build('t3bad', 't3', 'id', 'v', 16, 4, 0, 0, 'manhattan');
 \set ON_ERROR_STOP on

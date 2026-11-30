@@ -69,10 +69,10 @@ typedef struct {
     bool need_reload;
     int nins, nexcl;
     bool trunc;
-    int64 *ins_ids; float *ins_vecs;        /* inserted since the build: nins unit vectors, dim16 floats each (zero padded) */
+    int64 *ins_ids; float *ins_vecs;        /* inserted since the build: nins vectors, dim16 floats each (zero padded) */
     int dim16;                              /* row stride of ins_vecs: dim rounded up to 16 (whole SIMD vectors, no tail) */
     int metric;
-    float *ins_n2;                          /* L2: |x|^2 of every pending insert (ins_vecs are then not unit vectors) */
+    float *ins_n2;                          /* |x|^2 of every pending insert (ins_vecs: the vectors as given, every metric) */
     int64 *excl;                            /* sorted ids to drop from the image's answer: deleted or re-inserted */
 } KvEntry;
 static KvEntry kv_cache[KV_MAXIDX];
@@ -488,13 +488,11 @@ static void kv_pending_load(FunctionCallInfo fcinfo, KvEntry *e, int64 pmax){
         slot = kv_map_slot(&map, id);
         if(op == 'I' && !n3){
             int len; const float *x = kv_array_floats(DatumGetArrayTypeP(dv), &len);
-            float *dst; double nn = 0; int d;
+            float *dst;
             if(len > dim || len < dim - 3) ereport(ERROR, (errmsg("kci_vec: pending vector of %d dims for an index of %d dims (id " INT64_FORMAT ")", len, dim, id)));
             if(*slot < 0){ *slot = nins; ids[nins] = id; nins++; }
             dst = vecs + (size_t)(*slot) * dim16;
             memset(dst, 0, sizeof(float) * dim16); memcpy(dst, x, sizeof(float) * len);
-            for(d = 0; d < dim; d++) nn += (double)dst[d] * dst[d];
-            if(metric == 0 && nn > 0){ float s = (float)(1.0 / sqrt(nn)); for(d = 0; d < dim; d++) dst[d] *= s; }
             live[*slot] = true;
         } else {                                        /* 'D' (or an insert without a vector): gone */
             if(*slot >= 0) live[*slot] = false;
@@ -567,12 +565,12 @@ static void kv_dot_init(void){
 #endif
 }
 
-/* keep the k best (score desc) in arr[0..n) */
+#define KV_BETTER(s, id, s2, id2) ((s) > (s2) || ((s) == (s2) && (id) < (id2)))
 static void kv_topk_push(int64 *ids, float *sc, int *n, int k, int64 id, float s){
     int i;
     if(*n < k){ i = (*n)++; }
-    else { if(s <= sc[k-1]) return; i = k - 1; }
-    while(i > 0 && sc[i-1] < s){ ids[i] = ids[i-1]; sc[i] = sc[i-1]; i--; }
+    else { if(!KV_BETTER(s, id, sc[k-1], ids[k-1])) return; i = k - 1; }
+    while(i > 0 && KV_BETTER(s, id, sc[i-1], ids[i-1])){ ids[i] = ids[i-1]; sc[i] = sc[i-1]; i--; }
     ids[i] = id; sc[i] = s;
 }
 
@@ -963,18 +961,36 @@ static Datum kv_search(FunctionCallInfo fcinfo, ArrayType *allowed){
     metric = kci_vec_metric(e->v);
     for(i = 0; i < n; i++) kv_topk_push(oid, osc, &on, k, (int64)ids[i], metric == 1 ? -sc[i] : sc[i]);
     if(e->tracked && e->nins){                       /* the inserts since the build: exact scores, merged in */
-        double nn = 0; float qs, s4[4]; int d, j, r, dim16 = e->dim16;
-        float *q16 = (float*)palloc0(sizeof(float) * dim16);
+        double nn = 0, x2max = 0; float qs, s4[4], kth = -INFINITY, margin; int d, j, r, nc = 0, dim16 = e->dim16;
+        float *q16 = (float*)palloc0(sizeof(float) * dim16), *ap = (float*)palloc(sizeof(float) * e->nins);
+        int64 *tid = (int64*)palloc(sizeof(int64) * k); float *tsc = (float*)palloc(sizeof(float) * k); int tn = on;
         memcpy(q16, q, sizeof(float) * dim);
         for(d = 0; d < dim; d++) nn += (double)q[d] * q[d];
         qs = nn > 0 ? (float)(1.0 / sqrt(nn)) : 0.0f;
-        if(metric != 0) qs = 1.0f;
         if(!kv_dot4) kv_dot_init();
+        memcpy(tid, oid, sizeof(int64) * on); memcpy(tsc, osc, sizeof(float) * on);
         for(j = 0; j < e->nins; j += 4){             /* the rows past nins are zero (allocated and cleared in the load) */
             kv_dot4(q16, e->ins_vecs + (size_t)j * dim16, dim16, dim16, s4);
-            for(r = 0; r < 4 && j + r < e->nins; r++) if(kv_allowed(&flt, e->ins_ids[j + r]))
-                kv_topk_push(oid, osc, &on, k, e->ins_ids[j + r], metric == 1 ? -((float)nn - 2.0f * s4[r] + e->ins_n2[j + r]) : s4[r] * qs);
+            for(r = 0; r < 4 && j + r < e->nins; r++){ const float n2 = e->ins_n2[j + r]; float a;
+                if(n2 > x2max) x2max = n2;
+                a = metric == 1 ? -((float)nn - 2.0f * s4[r] + n2) : metric == 0 ? (n2 > 0 ? s4[r] * qs / sqrtf(n2) : 0.0f) : s4[r];
+                ap[j + r] = a;
+                if(kv_allowed(&flt, e->ins_ids[j + r])) kv_topk_push(tid, tsc, &tn, k, e->ins_ids[j + r], a); }
         }
+        if(tn == k) kth = tsc[k - 1];
+        /* the fast scores are off by rounding only: well below 1e-4 of these magnitudes */
+        margin = (float)(1e-4 * (metric == 1 ? nn + x2max + 1e-30 : metric == 0 ? 1.0 : sqrt(nn * x2max) + 1e-30));
+        {
+            float *xs, *es; int *at = (int*)palloc(sizeof(int) * e->nins), rc;
+            for(j = 0; j < e->nins; j++) if(kv_allowed(&flt, e->ins_ids[j]) && ap[j] >= kth - margin) at[nc++] = j;
+            xs = (float*)palloc(sizeof(float) * (size_t)dim * (nc + 1)); es = (float*)palloc(sizeof(float) * (nc + 1));
+            for(i = 0; i < nc; i++) memcpy(xs + (size_t)i * dim, e->ins_vecs + (size_t)at[i] * dim16, sizeof(float) * dim);
+            rc = nc ? kci_vec_score_exact(e->v, q, xs, nc, es) : -1;
+            for(i = 0; i < nc; i++){ j = at[i];
+                kv_topk_push(oid, osc, &on, k, e->ins_ids[j], rc >= 0 && es[i] == es[i] ? (metric == 1 ? -es[i] : es[i]) : ap[j]); }
+            pfree(xs); pfree(at); pfree(es);
+        }
+        pfree(q16); pfree(ap); pfree(tid); pfree(tsc);
     }
     for(i = 0; i < on; i++){
         values[0] = Int64GetDatum(oid[i]);
