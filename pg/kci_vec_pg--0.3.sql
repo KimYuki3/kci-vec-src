@@ -64,6 +64,7 @@ RETURNS boolean AS 'MODULE_PATHNAME', 'kci_vec_pg_image_here' LANGUAGE C STRICT 
 -- k nearest by the index's metric, nearest first: nprobe lists scanned, rerank candidates re-scored with the float
 -- rows; with a tracked table the inserts since the build are scanned exactly and merged, deleted rows are left out.
 -- score: cosine and inner product as they are (larger = nearer); 'l2': the squared distance (smaller = nearer).
+-- nprobe 0: the exact answer, no row missed (every row compared, rerank not used).
 CREATE FUNCTION kci_vec_search(name text, q real[], k int DEFAULT 10, nprobe int DEFAULT 32, rerank int DEFAULT 100)
 RETURNS TABLE(id bigint, score real)
 AS 'MODULE_PATHNAME', 'kci_vec_pg_search' LANGUAGE C STRICT STABLE PARALLEL RESTRICTED ROWS 10;

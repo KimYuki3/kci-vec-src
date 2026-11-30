@@ -476,9 +476,11 @@ int      kci_vec_exact_short_if(KciVec *v, int m, int threads, float min_share, 
  * kci_vec_search_filtered return what kci_vec_search_exact (_filtered) returns - no row is missed, whatever ef /
  * rerank_n are given (they are not used) - and take longer; the time grows with the number of rows. on = 0, as an
  * index is created or loaded: the searches of the index. threads: for the exact answer, 0 = all cores (one caller
- * at a time), 1 when many threads search at once; with a filter always the calling thread only. The other searches
- * (kci_vec_search_ivf, _learned, _voted...) are not changed. Not saved. Returns 0; -1 for an index without the
- * floats (created with keep_float 0, search-only) - its exact score cannot be given. */
+ * at a time), 1 when many threads search at once; with a filter always the calling thread only. The list, learned
+ * and voted searches too (kci_vec_search_ivf, _ivf_filtered, _learned, _voted, _voted_short): with it on they give
+ * the exact answer, nprobe / per_list / voters are not used, and they answer where the index has no lists or votes
+ * (with it off they return a negative number there). Not saved. Returns 0; -1 for an index without the floats
+ * (created with keep_float 0, search-only) - its exact score cannot be given. */
 int      kci_vec_set_exact(KciVec *v, int on, int threads);
 int      kci_vec_get_exact(const KciVec *v);
 /* The m of the data kci_vec_exact_short made, 0 when there is none. */

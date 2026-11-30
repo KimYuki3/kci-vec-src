@@ -14,9 +14,11 @@ static int even(uint64_t id, void *ctx){ (void)ctx; return (id & 1) == 0; }
 /* both ways on nq questions: the scores must be equal one by one (ids too, except among equal scores) */
 static void same(KciVec *v, const float *Q, int nq, int dim, int k, int threads, KciVecFilter f, const char *what){
     uint64_t *a = malloc(8u*k), *b = malloc(8u*k); float *sa = malloc(4u*k), *sb = malloc(4u*k);
-    long h0 = kv_sure_hits, bad = 0, badid = 0;
+    long h0 = kv_sure_hits, bad = 0, badid = 0, fc = 0;
     for(int q=0;q<nq;q++){
+        long f0 = kv_sure_fcalls;
         kv_sure_on = 1; int n = f ? kci_vec_search_exact_filtered(v, Q + (size_t)q*dim, k, threads, f, NULL, a, sa) : kci_vec_search_exact(v, Q + (size_t)q*dim, k, threads, a, sa);
+        fc += kv_sure_fcalls - f0;
         kv_sure_on = 0; int m = f ? kci_vec_search_exact_filtered(v, Q + (size_t)q*dim, k, threads, f, NULL, b, sb) : kci_vec_search_exact(v, Q + (size_t)q*dim, k, threads, b, sb);
         kv_sure_on = 1;
         if(n != m){ bad++; continue; }
@@ -26,6 +28,8 @@ static void same(KciVec *v, const float *Q, int nq, int dim, int k, int threads,
     }
     printf("%s: %d questions, k %d, %d threads: answered by proof %ld times, scores that differ %ld, ids that differ %ld\n",
            what, nq, k, threads, kv_sure_hits - h0, bad, badid);
+    if(f) printf("    the filter was asked for %.1f rows a question in the scan by proof (of %u rows)\n",
+                 (double)fc/nq, kci_vec_count(v));
     CHECK(kv_sure_hits - h0 == nq, "%s: the proof path answered %ld of %d", what, kv_sure_hits - h0, nq);
     CHECK(bad == 0 && badid == 0, "%s: %ld scores and %ld ids differ from the float scan", what, bad, badid);
     free(a); free(b); free(sa); free(sb);
@@ -128,6 +132,28 @@ static void run(int metric, int dim, int n, int shape){
       printf("  set_exact: %d questions x 4 searches at width 12: on, differ from the exact answer %ld; off again, differ from before %ld (the index's own answer differed from the exact one in %ld)\n", nq, on, off, miss);
       CHECK(on == 0, "%s: set_exact on, %ld answers are not the exact ones", what, on);
       CHECK(off == 0, "%s: set_exact off again, %ld answers changed", what, off);
+      kci_vec_searcher_free(s); free(g0); free(n0); }
+    { int ivf = kci_vec_build_ivf(v, 16, 2); KciVecSearcher *s = kci_vec_searcher_new(v); int k = 10; long off = 0, on = 0, miss = 0, neg = 0;
+      uint64_t *g0 = malloc(sizeof(uint64_t)*(size_t)nq*5*k), a[64], e[64]; float sa[64], se[64]; int *n0 = malloc(sizeof(int)*(size_t)nq*5);
+      uint32_t voters[2] = { 0, 1 }; float qs[8] = { 0 };
+      for(int pass=0; pass<3; pass++){
+          if(pass == 1) CHECK(kci_vec_set_exact(v, 1, 2) == 0, "%s: set_exact(1) refused", what);
+          if(pass == 2) CHECK(kci_vec_set_exact(v, 0, 0) == 0, "%s: set_exact(0) refused", what);
+          for(int q=0;q<nq;q++){ const float *qq = Q + (size_t)q*dim;
+              for(int w=0; w<5; w++){
+                  int n = w == 0 ? kci_vec_search_ivf(s, qq, k, 1, 12, a, sa) : w == 1 ? kci_vec_search_ivf_filtered(s, qq, k, 1, 12, even, NULL, a, sa)
+                        : w == 2 ? kci_vec_search_learned(s, qq, k, 1, 4, 0, a, sa) : w == 3 ? kci_vec_search_voted(s, qq, voters, 2, k, 12, a, sa)
+                        : kci_vec_search_voted_short(s, qq, qs, 12, voters, 2, k, 12, a, sa);
+                  uint64_t *g = g0 + ((size_t)q*5+w)*k;
+                  if(pass == 0){ n0[q*5+w] = n; neg += n < 0; memcpy(g, a, sizeof(uint64_t)*(size_t)(n>0?n:0)); continue; }
+                  if(pass == 2){ off += n != n0[q*5+w] || memcmp(g, a, sizeof(uint64_t)*(size_t)(n>0?n:0)) != 0; continue; }
+                  int m = w == 1 ? kci_vec_search_exact_filtered(v, qq, k, 1, even, NULL, e, se) : kci_vec_search_exact(v, qq, k, 1, e, se);
+                  on += n != m || memcmp(a, e, sizeof(uint64_t)*(size_t)(m>0?m:0)) != 0 || memcmp(sa, se, sizeof(float)*(size_t)(m>0?m:0)) != 0;
+                  miss += n0[q*5+w] != m || memcmp(g, e, sizeof(uint64_t)*(size_t)(m>0?m:0)) != 0; } } }
+      printf("  set_exact, lists (built: %s) / learned / voted: %d questions x 5 searches: on, differ from the exact answer %ld; off again, differ from before %ld (off: %ld not exact, %ld refused)\n",
+             ivf == 0 ? "yes" : "no", nq, on, off, miss, neg);
+      CHECK(on == 0, "%s: set_exact on, %ld list / learned / voted answers are not the exact ones", what, on);
+      CHECK(off == 0, "%s: set_exact off again, %ld list / learned / voted answers changed", what, off);
       kci_vec_searcher_free(s); free(g0); free(n0); }
     kci_vec_free(v); free(c); free(X); free(Q);
 }

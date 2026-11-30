@@ -912,8 +912,9 @@ static Datum kv_search(FunctionCallInfo fcinfo, ArrayType *allowed){
     int64 *oid; float *osc; int on = 0;
     Datum values[2]; bool nulls[2] = {false, false};
 
+    const bool exact = nprobe == 0;
     if(k <= 0 || k > 10000) ereport(ERROR, (errmsg("kci_vec: k must be 1..10000")));
-    if(nprobe <= 0) nprobe = 32;
+    if(nprobe < 0) nprobe = 32;
     if(rerank < k) rerank = k;
     q = kv_array_floats(qa, &qlen);
     if(qlen > dim || qlen < dim - 3) ereport(ERROR, (errmsg("kci_vec: query of %d dims for an index of %d dims", qlen, dim)));
@@ -943,6 +944,12 @@ static Datum kv_search(FunctionCallInfo fcinfo, ArrayType *allowed){
     InitMaterializedSRF(fcinfo, 0);
     ids = (uint64_t*)palloc(sizeof(uint64_t) * k); sc = (float*)palloc(sizeof(float) * k);
     if(e->tracked && e->trunc) n = 0;
+    else if(exact){                                  /* one thread: this backend's own */
+        if(flt.allow && !flt.nallow) n = 0;
+        else if(flt.allow || (e->tracked && e->nexcl)) n = kci_vec_search_exact_filtered(e->v, q, k, 1, kv_filt, &flt, ids, sc);
+        else n = kci_vec_search_exact(e->v, q, k, 1, ids, sc);
+        if(n < 0) ereport(ERROR, (errmsg("kci_vec: index \"%s\" cannot give the exact answer (nprobe 0): its float rows are not kept", name)));
+    }
     else if(flt.allow) n = flt.nallow ? kci_vec_search_ivf_filtered(e->s, q, k, nprobe, rerank, kv_filt, &flt, ids, sc) : 0;
     else {
         n = kci_vec_search_ivf(e->s, q, k, nprobe, rerank, ids, sc);

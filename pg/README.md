@@ -48,7 +48,7 @@ SELECT kci_vec_refresh('docs');              -- fold the pending changes into th
 | function | what it does |
 |---|---|
 | `kci_vec_build(name, rel, id_col, vec_col, nlist=0, threads=0, train_iters=0, train_sample=0, metric='cosine')` | Builds the index from the table. `metric`: `'cosine'`, `'l2'` (Euclidean) or `'ip'` (inner product). Returns the rows indexed. |
-| `kci_vec_search(name, q, k=10, nprobe=32, rerank=100)` | `(id bigint, score real)`, nearest first. `score`: cosine or inner product as they are (larger is nearer); for `'l2'` the squared distance (smaller is nearer). Larger `nprobe` / `rerank`: more accurate, slower. |
+| `kci_vec_search(name, q, k=10, nprobe=32, rerank=100)` | `(id bigint, score real)`, nearest first. `score`: cosine or inner product as they are (larger is nearer); for `'l2'` the squared distance (smaller is nearer). Larger `nprobe` / `rerank`: more accurate, slower. `nprobe` 0: the exact answer, no row missed (every row is compared; slower on large tables; `rerank` is not used). |
 | `kci_vec_search(name, q, k, nprobe, rerank, allowed bigint[])` | The same among the ids in `allowed` only. |
 | `kci_vec_track(name)` / `kci_vec_untrack(name)` | Start / stop following the table's changes. While tracked, a search sees them at once. |
 | `kci_vec_refresh(name, threads=0, full=false)` | Folds the pending changes into the index. |

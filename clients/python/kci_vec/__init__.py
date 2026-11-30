@@ -671,11 +671,12 @@ class KciVec:
         that finds fewer than k answers is answered again by brute force, so no allowed id is left out when fewer than
         k exist (a callable is then called once per vector). Both need the floats (rerank > 0).
         Exact answers: when the index is built and keeps its floats (rerank > 0), a search with method 'auto' misses
-        no row (with a filter: no row whose id passes); ef / nprobe / rerank_n are not used then. The time grows with
-        the number of rows (above 10 M numbers this needs the graph to cover every vector, as it does after build()).
+        no row (with a filter: no row whose id passes; a callable filter is called only for the rows that cannot be
+        ruled out); ef / nprobe / rerank_n are not used then. The time grows with the number of rows (above 10 M
+        numbers this needs the graph to cover every vector, as it does after build()).
         On an index of more than 40 M numbers (count x dim) all cores are used (exact_threads),
-        and the index's own search answers instead when ef / nprobe / rerank_n is given, a quantized graph or lists
-        are built, or the filter is a callable.
+        and the index's own search answers instead when ef / nprobe / rerank_n is given, or a quantized graph or lists
+        are built.
         The index's own search at any size: method='graph' / 'lists', or exact_cells = 0. exact_cells = a number
         limits the exact answer to indexes of at most that many numbers.
         When the index's own search answers and neither ef nor rerank_n is given, the width and the shortlist that
@@ -683,7 +684,7 @@ class KciVec:
         k = int(k)
         if method == "auto" and self._small_exact() and (filter is None or hasattr(self.lib, "kci_vec_search_exact_filtered")):
             big = self._cells() > _EXACT_SMALL
-            own = big and (ef is not None or nprobe is not None or rerank_n is not None or self.qg or self._lists or callable(filter))
+            own = big and (ef is not None or nprobe is not None or rerank_n is not None or self.qg or self._lists)
             if not own:
                 return self.search_exact(query, k=k, threads=self.exact_threads or (0 if big else 1), filter=filter)
         cb, ctx, m, _keep = self._filter(filter)

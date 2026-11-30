@@ -182,6 +182,23 @@ SELECT (SELECT array_agg(id ORDER BY id) FROM kci_vec_search('t3l2', (SELECT v F
 INSERT INTO t3 VALUES (90013, ARRAY[0.01,0,0,0,0,0,0,0]::vector);
 SELECT kci_vec_refresh('t3l2') AS l2_rows;
 SELECT diffs, (SELECT id FROM kci_vec_search('t3l2', ARRAY[0.01,0,0,0,0,0,0,0]::real[], 1, 16, 1000)) AS nearest_90013 FROM kci_vec_status() WHERE name = 't3l2';
+\echo '--- (2026-11-30) nprobe 0: no row missed in the top 20 for 30 questions (pending insert and delete too, and with allowed); all t'
+INSERT INTO t3 SELECT 90014, v FROM t3 WHERE id = 21;
+DELETE FROM t3 WHERE id = 22;
+-- each of the 20 returned rows is a row of the table and within the exact 20th distance (1e-4 for float rounding):
+-- rows 11 and 90011 are one vector twice, so their order among themselves is open
+SELECT bool_and((SELECT count(DISTINCT s.id) FROM kci_vec_search('t3l2', (SELECT v FROM t3 WHERE id = qi), 20, 0, 0) s
+                 WHERE (SELECT x.v <-> (SELECT v FROM t3 WHERE id = qi) FROM t3 x WHERE x.id = s.id)
+                    <= (SELECT v <-> (SELECT v FROM t3 WHERE id = qi) FROM t3 ORDER BY 1 LIMIT 1 OFFSET 19) + 1e-4) = 20) AS l2_nprobe0_misses_none,
+       bool_and((SELECT count(DISTINCT s.id) FROM kci_vec_search('t3ip', (SELECT v FROM t3 WHERE id = qi), 20, 0, 0) s
+                 WHERE (SELECT x.v <#> (SELECT v FROM t3 WHERE id = qi) FROM t3 x WHERE x.id = s.id)
+                    <= (SELECT v <#> (SELECT v FROM t3 WHERE id = qi) FROM t3 ORDER BY 1 LIMIT 1 OFFSET 19) + 1e-4) = 20) AS ip_nprobe0_misses_none,
+       bool_and((SELECT count(DISTINCT s.id) FROM kci_vec_search('t3l2', (SELECT v FROM t3 WHERE id = qi), 20, 0, 0, ARRAY(SELECT id FROM t3 WHERE id % 3 = 0)) s
+                 WHERE s.id % 3 = 0 AND (SELECT x.v <-> (SELECT v FROM t3 WHERE id = qi) FROM t3 x WHERE x.id = s.id)
+                    <= (SELECT v <-> (SELECT v FROM t3 WHERE id = qi) FROM t3 WHERE id % 3 = 0 ORDER BY 1 LIMIT 1 OFFSET 19) + 1e-4) = 20) AS l2_allowed_nprobe0_misses_none,
+       sum(CASE WHEN (SELECT array_agg(id ORDER BY score, id) FROM kci_vec_search('t3l2', (SELECT v FROM t3 WHERE id = qi), 20, 1, 20))
+     = (SELECT array_agg(id ORDER BY d, id) FROM (SELECT id, v <-> (SELECT v FROM t3 WHERE id = qi) AS d FROM t3 ORDER BY 2, 1 LIMIT 20) x) THEN 0 ELSE 1 END) AS l2_nprobe1_differs_of_30
+FROM generate_series(101, 3001, 100) qi;
 \set ON_ERROR_STOP off
 SELECT kci_vec_build('t3bad', 't3', 'id', 'v', 16, 4, 0, 0, 'manhattan');
 \set ON_ERROR_STOP on

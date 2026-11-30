@@ -47,7 +47,7 @@ SELECT kci_vec_refresh('docs');              -- 溜まった更新を索引に�
 | 関数 | すること |
 |---|---|
 | `kci_vec_build(name, rel, id_col, vec_col, nlist=0, threads=0, train_iters=0, train_sample=0, metric='cosine')` | 表から索引を作る。`metric` は `'cosine'`・`'l2'` (ユークリッド)・`'ip'` (内積)。入れた行数を返す |
-| `kci_vec_search(name, q, k=10, nprobe=32, rerank=100)` | `(id bigint, score real)` を近い順に返す。`score` は cosine・内積ならそのまま (大きいほど近い)、`'l2'` は距離の 2 乗 (小さいほど近い)。`nprobe`・`rerank` を大きくすると正確になり、遅くなる |
+| `kci_vec_search(name, q, k=10, nprobe=32, rerank=100)` | `(id bigint, score real)` を近い順に返す。`score` は cosine・内積ならそのまま (大きいほど近い)、`'l2'` は距離の 2 乗 (小さいほど近い)。`nprobe`・`rerank` を大きくすると正確になり、遅くなる。`nprobe` を 0 にすると取りこぼしのない答え (全行と比べるので大きな表では遅い。`rerank` は使わない) |
 | `kci_vec_search(name, q, k, nprobe, rerank, allowed bigint[])` | 同じで、`allowed` の id の中からだけ |
 | `kci_vec_track(name)` / `kci_vec_untrack(name)` | 表の更新を追い始める / やめる。追っている間、検索は更新をすぐ見る |
 | `kci_vec_refresh(name, threads=0, full=false)` | 溜まった更新を索引に入れる |

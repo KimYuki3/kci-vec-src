@@ -3398,6 +3398,7 @@ typedef struct { uint32_t row; int d; float rd, e2; } KvSureC;
 struct KvSure { uint32_t n, xbits, nc; float gs, xmax; KvSureC *cl; float e[]; };   /* xbits: xmax while it is made (a float >= 0 orders as its bits) */
 static int kv_sure_on = 1;
 static long kv_sure_hits;                 /* searches answered this way (the tests look) */
+static long kv_sure_fcalls;
 static long kv_sure_skipped;              /* rows left out by the short rows, all searches */
 struct KvSureS { int m; uint32_t n; float gs, g2, hhat; float *mu, *B, *eh, *t; int8_t *h; };   /* B: m rows of dim; h: n rows of m; eh, t: per row */
 static void kv_sures_free(struct KvSureS *x){ if(!x) return; free(x->mu); free(x->B); free(x->eh); free(x->t); free(x->h); free(x); }
@@ -3441,15 +3442,14 @@ static const struct KvSure *kv_sure_get(KciVec *v, int threads){
 static inline float kv_fi8dot(int dim, const float *a, const int8_t *b){ float s=0; for(int d=0;d<dim;d++) s+=a[d]*(float)b[d]; return s; }
 typedef struct { KciVec *v; const int8_t *q; const float *e; double inv2; float eqn, xmax, qr; int qd; uint32_t lo, hi; int K; float nearw; Heap h; He *c; int cn, oom;
                  const struct KvSureS *sh; const int8_t *qh; double inv2h; float cq, s0, qhn, qpn; long skip0; float seed; int has_seed;
-                 KciVecFilter filt; void *fctx; } SureJob;
+                 KciVecFilter filt; void *fctx; long fcalls; } SureJob;
 static void *sure_worker(void *arg){
     SureJob *j=arg; KciVec *v=j->v; const int K=j->K; const float *e=j->e; int cap=0; const struct KvSureS *sh=j->sh;
-    j->skip0=0;
+    j->skip0=0; j->fcalls=0;
     hp_init(&j->h, K, 0); j->c=NULL; j->cn=0; j->oom=0;      /* min-heap: the K best lower ends */
     if(!j->h.a){ j->oom=1; return NULL; }
     for(uint32_t i=j->lo;i<j->hi;i++){
         if(v->dead && v->dead[i]) continue;
-        if(j->filt && !j->filt(v->vid[i], j->fctx)) continue;
         /* the line a row must reach */
         float line=j->seed; int has=j->has_seed;
         if(j->h.n==K && (!has || hp_top(&j->h).d>line)){ line=hp_top(&j->h).d; has=1; }
@@ -3459,6 +3459,7 @@ static void *sure_worker(void *arg){
         const int8_t *ci=vrow(v,i);
         const float mid=(float)((double)sdot(v, j->q, ci)*j->inv2) + (j->qd>=0 ? j->qr*(float)ci[j->qd] : 0.0f), sl=j->eqn*(j->xmax+e[i])+e[i]+KV_SURE_EPS, up=mid+sl, lw=mid-sl;
         if(has && up<line-j->nearw) continue;                  /* K rows are proven better */
+        if(j->filt){ j->fcalls++; if(!j->filt(v->vid[i], j->fctx)) continue; }
         if(j->cn==cap){ int nc=cap ? cap*2 : 4096; He *t=realloc(j->c, sizeof(He)*(size_t)nc); if(!t){ j->oom=1; return NULL; } j->c=t; cap=nc; }
         j->c[j->cn].d=up; j->c[j->cn++].id=i;
         if(j->h.n<K) hp_push(&j->h, lw, i);
@@ -3515,7 +3516,7 @@ static int kv_sure_top(KciVec *v, const float *uq, int K, int kk, int T, KciVecF
     }
     sure_worker(&jobs[T-1]);
     for(int t=0;t<T-1;t++) pthread_join(th[t], NULL);
-    size_t tot=0; for(int t=0;t<T;t++){ bad|=jobs[t].oom; tot+=(size_t)jobs[t].cn; }
+    size_t tot=0; for(int t=0;t<T;t++){ bad|=jobs[t].oom; tot+=(size_t)jobs[t].cn; __atomic_fetch_add(&kv_sure_fcalls, jobs[t].fcalls, __ATOMIC_RELAXED); }
     Heap lw; lw.a=NULL; He *c=NULL; Heap l2; l2.a=NULL;
     if(bad) goto out;
     hp_init(&lw, K, 0); if(!lw.a) goto out;
@@ -5509,21 +5510,27 @@ int kci_vec_search_rerank(KciVecSearcher *s, const float *query, int k, int ef, 
     kv_tw_depth++; int r=kci_vec_search_rerank_0(s, query, k, ef, rerank_n, out_ids, out_scores);
     if(s) s->jmode=0;
     return kv_tw_out(KV_TW_S(s), NULL, NULL, r, k, out_ids, out_scores); }
+#define KV_XACT_S(s) ((s) && KV_XACT((s)->v))
+#define KV_XACT_GO(s) do{ if(KV_XACT_S(s)){ int e_=kci_vec_search_exact((s)->v, query, k, (s)->v->xthr, out_ids, out_scores); if(e_>=0) return e_; } }while(0)
 int kci_vec_search_ivf(KciVecSearcher *s, const float *query, int k, int nprobe, int rerank_n, uint64_t *out_ids, float *out_scores){
     if(k<=0) return 0;
+    KV_XACT_GO(s);
     kv_tw_depth++; int r=kci_vec_search_ivf_0(s, query, k, nprobe, rerank_n, out_ids, out_scores);
     return kv_tw_out(KV_TW_S(s), NULL, NULL, r, k, out_ids, out_scores); }
 int kci_vec_search_learned(KciVecSearcher *s, const float *query, int k, int nclusters, int per_list, int ef, uint64_t *out_ids, float *out_scores){
     if(k<=0) return 0;
+    KV_XACT_GO(s);
     kv_tw_depth++; int r=kci_vec_search_learned_0(s, query, k, nclusters, per_list, ef, out_ids, out_scores);
     return kv_tw_out(KV_TW_S(s), NULL, NULL, r, k, out_ids, out_scores); }
 int kci_vec_search_voted(KciVecSearcher *s, const float *query, const uint32_t *voters, int nvoters, int k, int rerank, uint64_t *out_ids, float *out_scores){
     if(k<=0) return 0;
+    KV_XACT_GO(s);
     kv_tw_depth++; int r=kci_vec_search_voted_0(s, query, voters, nvoters, k, rerank, out_ids, out_scores);
     return kv_tw_out(KV_TW_S(s), NULL, NULL, r, k, out_ids, out_scores); }
 int kci_vec_search_voted_short(KciVecSearcher *s, const float *query, const float *qshort, int keep, const uint32_t *voters, int nvoters,
                                int k, int rerank, uint64_t *out_ids, float *out_scores){
     if(k<=0) return 0;
+    KV_XACT_GO(s);
     kv_tw_depth++; int r=kci_vec_search_voted_short_0(s, query, qshort, keep, voters, nvoters, k, rerank, out_ids, out_scores);
     return kv_tw_out(KV_TW_S(s), NULL, NULL, r, k, out_ids, out_scores); }
 /* with a filter: inside, a row passes when any id on it passes (kv_tw_filt); outside, only the ids that pass are given */
@@ -5542,6 +5549,8 @@ int kci_vec_search_filtered(KciVecSearcher *s, const float *query, int k, int ef
 int kci_vec_search_ivf_filtered(KciVecSearcher *s, const float *query, int k, int nprobe, int rerank_n,
                                 KciVecFilter filt, void *ctx, uint64_t *out_ids, float *out_scores){
     if(k<=0) return 0;
+    if(KV_XACT_S(s)){                                         /* as kci_vec_search_filtered */
+        int e=kci_vec_search_exact_filtered(s->v, query, k, filt ? 1 : s->v->xthr, filt, ctx, out_ids, out_scores); if(e>=0) return e; }
     KvTwF w={ s ? s->v : NULL, filt, ctx };
     int wrap = s && filt && s->v->tw && s->v->tw->ntw && kv_tw_depth==0;
     kv_tw_depth++;
