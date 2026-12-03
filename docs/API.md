@@ -219,6 +219,49 @@ d.unique = True         # one result per distinct vector (default: every number 
 
 Boilerplate and empty fields give many identical vectors. `dedup=True` is for such data.
 
+### The nearest neighbours of every vector (a kNN graph)
+
+A search answers one question. This gives, for every stored vector at once, the vectors nearest to it: for clustering, for a 2-D map (UMAP, t-SNE), for finding near-duplicates or vectors with no company.
+
+```python
+import numpy as np
+from kci_vec.neighbors import knn_graph
+
+X = np.random.default_rng(0).standard_normal((2000, 64)).astype(np.float32)   # your vectors: float32 [n, dim]
+indices, distances = knn_graph(X, k=15)        # both arrays are [n, 15]
+# indices[i]: the row numbers of the 15 rows nearest to row i, nearest first; distances[i]: how far (smaller = nearer)
+```
+
+- Distances: `metric="cosine"` (1 - cosine, the default), `"euclidean"` (also `"l2"`), `"sqeuclidean"`.
+- A row is not in its own answer. `include_self=True` puts it first (distance 0), the way scikit-learn and UMAP count.
+- Rows that are exact copies of each other are each other's nearest (distance 0).
+- With nothing else given, the answer misses no neighbour while rows x rows x dim is at most 2 x 10^13 (440,000 rows of 100 dims, 220,000 of 400). Above that it goes through the graph and misses a few (glove-100, 400,000 rows, k 15, through the graph: 0.9965 of the true neighbours; the author's measurement). `exact=True` never misses at any size (the time grows with the square of the rows); `exact=False, ef=...` trades neighbours for time.
+
+From an index with ids of your own, use `KciVec.knn_graph` (inner product too):
+
+```python
+from kci_vec import KciVec
+
+g = KciVec(dim=64, rerank=200)
+g.add_many(np.arange(2000) * 10, X)            # ids 0, 10, 20, ...
+g.build()
+own, neighbours, scores = g.knn_graph(k=10)    # int64 [n], int64 [n, 10], float32 [n, 10]
+# line i is the id own[i]; neighbours[i] are its 10 nearest ids, best first; scores[i] as search() gives them
+```
+
+Lines come in the index's row order, which is not always the order of adding: go by the first array (`own` above). Deleted ids have no line. Where an id has fewer than k neighbours the line ends in -1 / -inf (+inf for L2). Do not add or delete from another thread during the call.
+
+As a scikit-learn step, `KciVecTransformer` goes where `KNeighborsTransformer(mode="distance")` would (needs scikit-learn and scipy):
+
+```py
+from kci_vec.neighbors import KciVecTransformer
+from sklearn.manifold import Isomap
+from sklearn.pipeline import make_pipeline
+
+emb = make_pipeline(KciVecTransformer(n_neighbors=15, metric="euclidean"),
+                    Isomap(n_neighbors=15, metric="precomputed")).fit_transform(X)
+```
+
 ### A read-only index shared by several processes
 
 ```python
@@ -313,6 +356,7 @@ Which values suit depends on the data. Decide while measuring recall.
 | `search_many(queries, k=10, **kw)` | many queries, one after another. Returns the arrays `(ids, scores)` |
 | `search_exact(query, k=10, threads=0, filter=None)` | the exact answer: no row is missed. For checking recall, or when a miss is not acceptable |
 | `score_exact(query, vectors)` | (0.2.25) the scores `search_exact` would give these vectors if they were in the index: a vector stored in the index gets exactly the score `search_exact` returns for it. For merging vectors kept elsewhere with an answer. Needs the floats |
+| `knn_graph(k=10, exact=None, ef=None, threads=0)` | (0.2.26) the `k` nearest ids of every id in the index. Returns the arrays `(ids, neighbours, scores)`. For the rows of a matrix: `kci_vec.neighbors.knn_graph(X, k=15)` |
 | `exact_short(m=0, threads=0)` | make the extra data for the exact answer by hand (see above). Returns a number between 0 and 1: about 0.8 and up the data suits it. `exact_short(-1)` drops it; `exact_short_m` tells whether an index has it (0 = no) |
 
 ### Changing, saving and the rest
@@ -440,6 +484,7 @@ Return values:
 | Quantized graph | `kci_vec_build_qg`, `kci_vec_build_qg_ex`, `kci_vec_build_qg_gate`, `kci_vec_build_qg_res`, `kci_vec_qg_bytes`, `kci_vec_searcher_set_qg`, `kci_vec_searcher_set_qg_exact` |
 | Partitioned lists | `kci_vec_build_ivf`, `kci_vec_build_ivf_ex`, `kci_vec_build_ivf_p` (every setting), `kci_vec_set_ivf_codes`, `kci_vec_set_ivf_training`, `kci_vec_search_ivf`, `kci_vec_search_ivf_filtered`, `kci_vec_searcher_set_probe_gap`, `kci_vec_searcher_set_rerank_int8` |
 | Exact answers | `kci_vec_search_exact`, `kci_vec_search_exact_filtered`, `kci_vec_score_exact` (0.2.25), `kci_vec_filter_id_bits`, `kci_vec_set_exact` / `kci_vec_get_exact` (on: `kci_vec_search`, `_search_r`, `_search_rerank`, `_search_filtered`, and since 0.2.24 `_search_ivf`, `_search_ivf_filtered`, `_search_learned`, `_search_voted` and `_search_voted_short` return the exact answer; off, the default: the index's own search), `kci_vec_exact_by_proof`, `kci_vec_exact_short`, `kci_vec_exact_short_if`, `kci_vec_exact_short_m` |
+| The nearest neighbours of every vector | `kci_vec_knn_graph` (0.2.26; width 0 = the default 3200, negative = exact) |
 | Search width | `kci_vec_calibrate`, `kci_vec_calibrate_queries`, `kci_vec_default_ef`, `kci_vec_default_rerank`, `kci_vec_set_default_ef` (`kci_vec_search_rerank` / `kci_vec_search_filtered` with `ef` 0 use the calibrated width), `kci_vec_judge`, `kci_vec_judge_queries`, `kci_vec_judged`, `kci_vec_judge_off`, `kci_vec_graph_recall`, `kci_vec_unreached`, `kci_vec_searcher_set_filter_fill` |
 | Change | `kci_vec_insert`, `kci_vec_delete`, `kci_vec_forget` (removes every trace of that vector), `kci_vec_compact`, `kci_vec_squeeze` |
 | Floats | `kci_vec_half_floats`, `kci_vec_float_mmap`, `kci_vec_set_float_source` (fetch the floats from your own store for the exact pass), `kci_vec_set_float`, `kci_vec_get_float`, `kci_vec_row_id` (the id of the vector in a row) |

@@ -18,6 +18,7 @@ v.search(query_vec, k=5)                 # [(id, cosine), ...] best first
 v.search(query_vec, k=5, nprobe=64, rerank_n=200)        # more lists / longer shortlist = higher recall
 v.search(query_vec, k=5, filter={12, 57, 901})           # only these ids (metadata, ACL); or filter=lambda id: ...
 ids, scores = v.search_many(queries, k=5)                # [nq, k] arrays
+own, nbrs, sc = v.knn_graph(k=10)                        # the 10 nearest ids of every id (kci_vec.neighbors: from a matrix, scikit-learn)
 v.set_rerank("int8")                      # 1/4 of the re-rank bytes; fine for text embeddings at k=100, not for CLIP
 v.insert(new_id, vec); v.delete(old_id); v.compact()
 v.save("index.kv", key=b"secret")        # encrypted + authenticated; wrong key or altered file -> load raises

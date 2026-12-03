@@ -205,6 +205,9 @@ def _bind(lib):
         s.kci_vec_exact_short_if.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_float, C.POINTER(C.c_float)]
     if hasattr(s, "kci_vec_exact_short_m"):
         s.kci_vec_exact_short_m.restype = C.c_int;  s.kci_vec_exact_short_m.argtypes = [C.c_void_p]
+    if hasattr(s, "kci_vec_knn_graph"):
+        s.kci_vec_knn_graph.restype = C.c_int64
+        s.kci_vec_knn_graph.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, c_u64p, c_u64p, c_f32p]
     return s
 
 
@@ -217,6 +220,7 @@ def _lib():
 
 
 _EXACT_SMALL = 40_000_000
+_KNN_EXACT = 20_000_000_000_000   # knn_graph: count x count x dim up to here is answered by the exact search
 
 
 def _f32(a):
@@ -745,6 +749,46 @@ class KciVec:
             for j, (vid, sc) in enumerate(self.search(q, k=k, **kw)):
                 ids[i, j] = vid; scores[i, j] = sc
         return ids, scores
+
+    def knn_graph(self, k=10, exact=None, ef=None, threads=0):
+        """The k nearest neighbours of every id in the index (a kNN graph), for clustering, UMAP / t-SNE, finding
+        near-duplicates. Returns (ids, neighbours, scores): int64 [n], int64 [n, k], float32 [n, k]. Line i is the
+        id ids[i]; neighbours[i] are its k nearest other ids, best first, with the scores search() gives (cosine,
+        |q - x|^2 for "l2", q.x for "ip"). Lines are in the index's row order, which a build may change: go by ids.
+        Deleted ids have no line. -1 / -inf (l2: +inf) where an id has fewer than k neighbours.
+        exact: True = no neighbour is missed (the exact search for every id; the time grows with the square of the
+        count), False = through the graph, which can miss some, None (default) = exact while
+        count x count x dim <= 20,000,000,000,000 and the floats are kept, else the graph.
+        ef: the width of the graph search (default 3200, or the calibrated width when wider). threads: 0 = all cores.
+        The index must be built (build()) unless the answer is exact. Do not add, insert or delete from another
+        thread during the call. For the rows of a matrix in one step, as indices and distances, see
+        kci_vec.neighbors.knn_graph."""
+        if not getattr(self, "_v", None):
+            raise ValueError("kci_vec: the index is closed")
+        if not hasattr(self.lib, "kci_vec_knn_graph"):
+            raise RuntimeError("this libkci_vec has no kci_vec_knn_graph; rebuild it from the current kci_vec.c")
+        if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or k < 1:
+            raise ValueError(f"knn_graph: k must be a whole number, 1 or more, not {k!r}")
+        if ef is not None and (not isinstance(ef, (int, np.integer)) or isinstance(ef, bool) or ef < 1 or ef > 32767):
+            raise ValueError("knn_graph: ef must be a whole number from 1 to 32767")
+        k = int(k)
+        n = int(self.lib.kci_vec_count(self._v))
+        floats = hasattr(self.lib, "kci_vec_has_floats") and self.lib.kci_vec_has_floats(self._v) == 1
+        if exact is None:
+            exact = floats and n * n * self.dim <= _KNN_EXACT
+        elif exact and not floats:
+            raise ValueError("knn_graph: exact=True needs the floats (rerank > 0 at creation)")
+        own = np.empty(max(n, 1), dtype=np.uint64); nb = np.empty((max(n, 1), k), dtype=np.uint64)
+        sc = np.empty((max(n, 1), k), dtype=np.float32)
+        r = self.lib.kci_vec_knn_graph(self._v, k, -1 if exact else int(ef or 0), int(threads),
+                                       own.ctypes.data_as(c_u64p), nb.ctypes.data_as(c_u64p), sc.ctypes.data_as(c_f32p))
+        if r < 0:
+            raise RuntimeError("knn_graph: this index cannot answer (no graph: call build(), or give exact=True; "
+                               "a search_only() index; or out of memory)")
+        own = own[:r].view(np.int64); nb = nb[:r].view(np.int64); sc = sc[:r]
+        if (own < 0).any() or (nb < -1).any():      # an id of 2**63 or more does not fit int64
+            raise ValueError("knn_graph: an id of 2**63 or more does not fit the int64 answer")
+        return own, nb, sc
 
     def learn(self, queries, answers, nclusters=0, list_cap=0, threads=0, pack=False):
         """Learn lists from a query sample, for data whose queries come from another distribution than the vectors and

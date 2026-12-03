@@ -5610,3 +5610,63 @@ int kci_vec_search_ivf_filtered(KciVecSearcher *s, const float *query, int k, in
     int r=kci_vec_search_ivf_filtered_0(s, query, k, nprobe, rerank_n, wrap ? kv_tw_filt : filt, wrap ? (void*)&w : ctx, out_ids, out_scores);
     r=kv_filt_fill(s, query, k, r, wrap ? kv_tw_filt : filt, wrap ? (void*)&w : ctx, out_ids, out_scores);
     return kv_tw_out(KV_TW_S(s), wrap ? filt : NULL, ctx, r, k, out_ids, out_scores); }
+
+/* kci_vec_knn_graph (see kci_vec.h): each row's vector is asked as a question for k + 1 answers through the public
+ * searches, on `threads` threads with a searcher each, and the id itself is left out of its answer. The first live
+ * row is done on the calling thread before the others start. */
+typedef struct { KciVec *v; int k, ef, rn, exact, err; const size_t *off; uint64_t *self, *ids; float *sc; } KvKg;
+static int kv_kg_row(KvKg *g, KciVecSearcher *s, uint32_t i, float *q, uint64_t *got, float *gs){
+    KciVec *v=g->v; const int k=g->k, K=k+1;
+    if(v->dead && v->dead[i]) return 0;
+    if(kci_vec_get_float(v, i, q)!=0) return -1;
+    int r = g->exact ? kci_vec_search_exact(v, q, K, 1, got, gs)
+          : g->rn    ? kci_vec_search_rerank(s, q, K, g->ef, g->rn, got, gs)
+          :            kci_vec_search_r(s, q, K, g->ef, got, gs);
+    if(r<0) return -1;
+    const float pad = v->l2==1 ? INFINITY : -INFINITY;
+    const int64_t grp=kv_tw_group(v, v->vid[i]); const uint32_t m = 1 + (grp>=0 ? v->tw->n[grp] : 0);
+    size_t o=g->off[i];
+    for(uint32_t a=0;a<m;a++,o++){
+        const uint64_t me = a ? v->tw->ids[grp][a-1] : v->vid[i]; int w=0;
+        g->self[o]=me;
+        for(int j=0;j<r && w<k;j++) if(got[j]!=me){ g->ids[o*k+w]=got[j]; if(g->sc) g->sc[o*k+w]=gs[j]; w++; }
+        for(;w<k;w++){ g->ids[o*k+w]=UINT64_MAX; if(g->sc) g->sc[o*k+w]=pad; } }
+    return 0;
+}
+static void kv_kg_run(void *c, size_t lo, size_t hi){
+    KvKg *g=c; KciVec *v=g->v; const int K=g->k+1; const size_t nd=(size_t)(v->dim>kci_vec_dim(v) ? v->dim : kci_vec_dim(v));
+    float *q=malloc(nd*sizeof(float)), *gs=malloc((size_t)K*sizeof(float)); uint64_t *got=malloc((size_t)K*8);
+    KciVecSearcher *s = g->exact ? NULL : kci_vec_searcher_new(v);
+    if(!q || !gs || !got || (!g->exact && !s)) __atomic_store_n(&g->err, 1, __ATOMIC_RELAXED);
+    else for(size_t i=lo;i<hi;i++){
+        if(__atomic_load_n(&g->err, __ATOMIC_RELAXED)) break;
+        if(kv_kg_row(g, s, (uint32_t)i, q, got, gs)!=0){ __atomic_store_n(&g->err, 1, __ATOMIC_RELAXED); break; } }
+    if(s) kci_vec_searcher_free(s);
+    if(q) kv_wipe(q, nd*sizeof(float));
+    free(q); free(gs); free(got);
+}
+int64_t kci_vec_knn_graph(KciVec *v, int k, int ef, int threads, uint64_t *out_self, uint64_t *out_ids, float *out_scores){
+    if(!v || !out_self || !out_ids || k<1 || k>16383 || ef>32767 || threads<0 || v->so) return -1;
+    if(v->count==0) return 0;
+    KvKg g; memset(&g, 0, sizeof g);
+    g.v=v; g.k=k; g.self=out_self; g.ids=out_ids; g.sc=out_scores; g.exact = ef<0;
+    if(!g.exact){
+        if(ef==0) ef = v->def_ef>3200 ? v->def_ef : 3200;      /* the width when none is given */
+        if(ef<2*(k+1)) ef=2*(k+1);
+        if(ef>32767) ef=32767;
+        g.ef=ef; g.rn = (v->keepf && v->vf) ? ef : 0; }        /* with the floats, every row of the width is scored on them */
+    size_t *off=malloc((size_t)v->count*sizeof(size_t)), total=0; uint32_t first=UINT32_MAX;
+    if(!off) return -1;
+    for(uint32_t i=0;i<v->count;i++){
+        off[i]=total;
+        if(v->dead && v->dead[i]) continue;
+        if(first==UINT32_MAX) first=i;
+        const int64_t grp=kv_tw_group(v, v->vid[i]);
+        total += 1 + (grp>=0 ? v->tw->n[grp] : 0); }
+    g.off=off;
+    if(first!=UINT32_MAX){
+        kv_kg_run(&g, first, (size_t)first+1);
+        if(!g.err) kv_par(v->count, threads, kv_kg_run, &g); }
+    free(off);
+    return g.err ? -1 : (int64_t)total;
+}

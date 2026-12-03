@@ -536,6 +536,23 @@ int      kci_vec_judge_off(KciVec *v);
  * 1..64, widths not ascending, n above 64). */
 int      kci_vec_graph_recall(KciVec *v, int k, int samples, const int *ef, int n, int threads, float *out_recall);
 
+/* The k nearest neighbours of every stored id (a kNN graph), for clustering, UMAP / t-SNE and the like: each stored
+ * vector is asked as a question and left out of its own answer.
+ * out_self[cap], out_ids[cap * k], out_scores[cap * k] (may be NULL), cap >= kci_vec_count(v). Line i is the id
+ * out_self[i], its neighbours out_ids[i*k .. i*k+k-1] best first, their scores as kci_vec_search gives them (cosine,
+ * |q-x|^2 for L2, q.x for inner product). Lines come in row order (kci_vec_row_id); deleted ids have no line; with
+ * kci_vec_set_dedup every id has its own line, and the ids that share its vector are its first neighbours. Where an
+ * id has fewer than k neighbours (k >= the number of ids) the rest of its line is UINT64_MAX with the score -inf
+ * (+inf for L2).
+ * ef: > 0 the width of the graph search (at least 2(k+1) is used); 0 = 3200, or the calibrated width
+ * (kci_vec_default_ef) when that is wider; with the floats kept every row of the width is scored on them. The graph
+ * can miss neighbours, fewer the wider it is. ef < 0 = the exact search for every id: no neighbour is missed, the
+ * time grows with the square of the number of vectors. threads: 0 = all cores.
+ * Needs the graph (kci_vec_build) unless ef < 0. Nothing else may change the index during the call.
+ * Returns the number of lines written, 0 for an empty index, -1 (bad arguments, k above 16383, a search-only index,
+ * no graph with ef >= 0, out of memory). */
+int64_t  kci_vec_knn_graph(KciVec *v, int k, int ef, int threads, uint64_t *out_self, uint64_t *out_ids, float *out_scores);
+
 #ifdef __cplusplus
 }
 #endif

@@ -219,6 +219,49 @@ d.unique = True         # 探した結果を「違うベクトルごとに 1 件
 
 定型文や空の欄など、同じ文章がくり返し出るデータでは、同じベクトルが大量に並びます。`dedup=True` は、そのためのものです。
 
+### 全部の点の「近い点の一覧」を作る (近傍グラフ)
+
+検索は 1 つの質問に答えます。こちらは、入っている全部の点について、近い点を一度に出します。似たものをまとめる (クラスタリング)、2 次元の地図にする (UMAP・t-SNE)、ほぼ同じ文書を探す、仲間のいない点を探す、といった使い道のためのものです。
+
+```python
+import numpy as np
+from kci_vec.neighbors import knn_graph
+
+X = np.random.default_rng(0).standard_normal((2000, 64)).astype(np.float32)   # 自分のベクトル: float32 の [n, dim]
+indices, distances = knn_graph(X, k=15)        # どちらも [n, 15]
+# indices[i] は、行 i に近い 15 行の番号 (近い順)。distances[i] はその距離 (小さいほど近い)
+```
+
+- 距離は `metric="cosine"` (1 − コサイン。既定)、`"euclidean"` (`"l2"` も同じ)、`"sqeuclidean"` (ユークリッドの 2 乗)。
+- 行そのものは答えに入りません。`include_self=True` で、先頭に自分 (距離 0) を入れた形になります (scikit-learn や UMAP が数える形)。
+- まったく同じ行どうしは、互いに一番近い点として出ます (距離 0)。
+- 何も指定しなければ、行数 × 行数 × 次元 が 20 兆まで (100 次元で 44 万行、400 次元で 22 万行) は取りこぼしのない答えです。それより大きいときはグラフをたどる方法になり、少し取りこぼします (glove-100 の 40 万行・k 15 をグラフで求めると、正解の 0.9965。開発者の計測)。`exact=True` で大きさによらず取りこぼしなし (時間は行数の 2 乗で増えます)、`exact=False, ef=...` で速さを優先できます。
+
+自分の番号で入れた索引からは `KciVec.knn_graph` を使います (内積の索引もこちら)。
+
+```python
+from kci_vec import KciVec
+
+g = KciVec(dim=64, rerank=200)
+g.add_many(np.arange(2000) * 10, X)            # 番号は 0, 10, 20, ...
+g.build()
+own, neighbours, scores = g.knn_graph(k=10)    # int64 [n]、int64 [n, 10]、float32 [n, 10]
+# 行 i は番号 own[i] の点。neighbours[i] はその近い 10 個の番号 (良い順)、scores[i] は search() と同じ点数
+```
+
+行の並びは索引の中の順で、入れた順とは限りません。必ず 1 つめの配列 (上の `own`) で対応を取ってください。消した番号の行はありません。近い点が k 個に足りない所は -1 / -inf (L2 は +inf) です。呼んでいるあいだは、ほかのスレッドから足したり消したりしないでください。
+
+scikit-learn の部品として使うときは `KciVecTransformer` です (scikit-learn と scipy が要ります)。`KNeighborsTransformer(mode="distance")` を置く所にそのまま置けます。
+
+```py
+from kci_vec.neighbors import KciVecTransformer
+from sklearn.manifold import Isomap
+from sklearn.pipeline import make_pipeline
+
+emb = make_pipeline(KciVecTransformer(n_neighbors=15, metric="euclidean"),
+                    Isomap(n_neighbors=15, metric="precomputed")).fit_transform(X)
+```
+
 ### 読むだけの索引を、複数のプロセスで共有する
 
 ```python
@@ -313,6 +356,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | `search_many(queries, k=10, **kw)` | 多くの質問を順に探す。`(ids, scores)` の配列を返す |
 | `search_exact(query, k=10, threads=0, filter=None)` | 正確な答えを出す (取りこぼしなし)。recall の確かめや、取りこぼしが許されないときに |
 | `score_exact(query, vectors)` | (0.2.25) 索引に入っていないベクトルに、`search_exact` が付けるはずの点数を付ける。索引の中にあるベクトルを渡すと、`search_exact` が返す点数とまったく同じになる。ほかに置いてあるベクトルを答えに合わせるときに。float を残した索引で使える |
+| `knn_graph(k=10, exact=None, ef=None, threads=0)` | (0.2.26) 入っている全部の番号について、近い `k` 個を出す。`(ids, neighbours, scores)` の配列を返す。行列をそのまま渡すなら `kci_vec.neighbors.knn_graph(X, k=15)` |
 | `exact_short(m=0, threads=0)` | 正確な答えを速くするデータを自分で作る (上の説明)。0 から 1 の数を返す。0.8 くらいから上なら、そのデータに向いている。`exact_short(-1)` で捨てる。持っているかどうかは `exact_short_m` で分かる (0 = 持っていない) |
 
 ### 変える・保存する・そのほか
@@ -440,6 +484,7 @@ kci_vec_free(v);
 | 量子化グラフ | `kci_vec_build_qg`、`kci_vec_build_qg_ex`、`kci_vec_build_qg_gate`、`kci_vec_build_qg_res`、`kci_vec_qg_bytes`、`kci_vec_searcher_set_qg`、`kci_vec_searcher_set_qg_exact` |
 | 区分け方式 | `kci_vec_build_ivf`、`kci_vec_build_ivf_ex`、`kci_vec_build_ivf_p` (すべての設定)、`kci_vec_set_ivf_codes`、`kci_vec_set_ivf_training`、`kci_vec_search_ivf`、`kci_vec_search_ivf_filtered`、`kci_vec_searcher_set_probe_gap`、`kci_vec_searcher_set_rerank_int8` |
 | 正確な答え | `kci_vec_search_exact`、`kci_vec_search_exact_filtered`、`kci_vec_score_exact` (0.2.25)、`kci_vec_filter_id_bits`、`kci_vec_set_exact` / `kci_vec_get_exact` (on にすると `kci_vec_search`・`_search_r`・`_search_rerank`・`_search_filtered`、0.2.24 からは `_search_ivf`・`_search_ivf_filtered`・`_search_learned`・`_search_voted`・`_search_voted_short` も正確な答えを返す。off (既定) は索引の探し方)、`kci_vec_exact_by_proof`、`kci_vec_exact_short`、`kci_vec_exact_short_if`、`kci_vec_exact_short_m` |
+| 全部の点の近い点の一覧 | `kci_vec_knn_graph` (0.2.26。幅 0 = 既定の 3200、負の値 = 取りこぼしなし) |
 | 探す幅 | `kci_vec_calibrate`、`kci_vec_calibrate_queries`、`kci_vec_default_ef`、`kci_vec_default_rerank`、`kci_vec_set_default_ef` (`kci_vec_search_rerank` / `kci_vec_search_filtered` は `ef` に 0 を渡すと測った幅を使う)、`kci_vec_judge`、`kci_vec_judge_queries`、`kci_vec_judged`、`kci_vec_judge_off`、`kci_vec_graph_recall`、`kci_vec_unreached`、`kci_vec_searcher_set_filter_fill` |
 | 変える | `kci_vec_insert`、`kci_vec_delete`、`kci_vec_forget` (そのベクトルの跡をすべて消す)、`kci_vec_compact`、`kci_vec_squeeze` |
 | float | `kci_vec_half_floats`、`kci_vec_float_mmap`、`kci_vec_set_float_source` (並べ直しのときに、自分の保管先から float を取ってくる)、`kci_vec_set_float`、`kci_vec_get_float`、`kci_vec_row_id` (その行のベクトルの id) |
