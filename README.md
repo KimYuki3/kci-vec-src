@@ -193,6 +193,7 @@ One dataset, one machine. Concurrent connections and filtered search were not me
 | `kci_vec.c` / `kci_vec.h` | The library |
 | `kci_sparse.c` | The word-matching index (for hybrid search) |
 | `clients/python/` | Python (`kci_vec`, `kci_vec.text`, `kci_vec.hybrid`) |
+| `clients/node/` | Node.js (experimental; built from this folder, not on npm) |
 | `pg/` | The PostgreSQL extension |
 | `tests/` | Tests |
 | `docs/quickstart_text.md` | The first ten minutes with the text layer |

@@ -1,0 +1,83 @@
+export type Id = number | bigint;
+export type Vector = Float32Array | Float64Array | number[];
+export type Ids = Id[] | BigUint64Array | Set<Id> | ArrayLike<number>;
+
+export interface KciVecOptions {
+  /** 'cosine' (default), 'l2' (squared Euclidean distance) or 'ip' (dot product) */
+  metric?: 'cosine' | 'l2' | 'ip';
+  M?: number;
+  efc?: number;
+  /** candidates scored on the floats; 0 keeps no floats (less memory, answers can miss rows). Default 200 */
+  rerank?: number;
+  /** l2 / ip: the longest vector to expect (0 = taken from the data at the build) */
+  maxNorm?: number;
+  /** keep identical vectors once */
+  dedup?: boolean;
+  /** answer ids as BigInt (needed for ids above 2^53 - 1) */
+  bigint?: boolean;
+}
+export interface SearchOptions {
+  ef?: number;
+  rerankN?: number;
+  /** only these ids may be answered */
+  filter?: Ids;
+  /** 'auto' (default): no row is missed while the floats are kept; 'graph': the graph search; 'exact' */
+  method?: 'auto' | 'graph' | 'exact';
+  threads?: number;
+}
+export interface Hit { id: Id; score: number; }
+export interface KnnGraph { count: number; k: number; ids: BigUint64Array; neighbors: BigUint64Array; scores: Float32Array; }
+
+export class KciVec {
+  constructor(dim: number, opts?: KciVecOptions);
+  readonly count: number;
+  readonly dim: number;
+  readonly metric: 'cosine' | 'l2' | 'ip';
+  readonly isBuilt: boolean;
+  readonly closed: boolean;
+  add(id: Id, vec: Vector): void;
+  addMany(ids: Ids, rows: Vector[] | Float32Array): number;
+  build(opts?: { threads?: number }): number;
+  buildAsync(opts?: { threads?: number }): Promise<number>;
+  search(query: Vector, k?: number, opts?: SearchOptions): Hit[];
+  searchAsync(query: Vector, k?: number, opts?: SearchOptions): Promise<Hit[]>;
+  insert(id: Id, vec: Vector): void;
+  delete(id: Id): boolean;
+  compact(): number;
+  save(file: string, key?: string | Uint8Array | null): void;
+  static load(file: string, key?: string | Uint8Array | null, opts?: { rerank?: number; bigint?: boolean }): KciVec;
+  knnGraph(k?: number, opts?: { exact?: boolean; ef?: number; threads?: number }): KnnGraph;
+  close(): void;
+}
+
+export type FieldValue = string | number | boolean | null | Array<string | number | boolean>;
+export type Fields = Record<string, FieldValue>;
+export type Condition = Record<string, unknown>;
+export namespace where {
+  /** the condition as a function of one record */
+  function matcher(cond: Condition): (record: Fields | null | undefined) => boolean;
+  /** the ids whose fields pass, for search(query, k, { filter }) */
+  function ids<T extends Id>(fieldsById: Map<T, Fields> | Record<number, Fields>, cond: Condition): T[];
+}
+
+/** vectors of your own with string ids, a text and fields each; saved as a folder the Python client also opens */
+export interface StoreRecord { id: string; vector: Vector; text?: string | null; fields?: Fields | null; }
+export interface StoreHit { id: string; score: number; text: string; fields: Fields; }
+export class Store {
+  constructor(opts?: { metric?: 'cosine' | 'l2' | 'ip' });
+  readonly size: number;
+  readonly dim: number;
+  readonly metric: 'cosine' | 'l2' | 'ip';
+  ids(): string[];
+  has(id: string): boolean;
+  get(id: string): { text: string; fields: Fields } | null;
+  /** an id that is already there is refused unless replace is true; a call that throws has added nothing */
+  add(records: StoreRecord[], opts?: { replace?: boolean }): string[];
+  delete(id: string): boolean;
+  /** best first. cosine / ip: larger = nearer; l2: the squared distance, smaller = nearer */
+  search(vector: Vector, k?: number, opts?: { where?: Condition; filter?: Iterable<string> }): StoreHit[];
+  /** key: a passphrase; the index, the ids, the texts and the fields are then encrypted */
+  save(dir: string, key?: string | Uint8Array | null): void;
+  static load(dir: string, key?: string | Uint8Array | null): Store;
+  close(): void;
+}

@@ -1,0 +1,6 @@
+src/
+build/
+node_modules/
+package-lock.json
+LICENSE
+*.tgz

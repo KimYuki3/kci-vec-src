@@ -1,0 +1,35 @@
+{
+  "name": "kci-vec",
+  "version": "0.2.30",
+  "private": true,
+  "description": "Embedded vector search for Node.js: exact answers by default, encrypted files",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "install": "node install.js",
+    "build": "node build.js",
+    "test": "node test.js && node test_store.js",
+    "prepack": "node pack-src.js"
+  },
+  "files": [
+    "index.js",
+    "where.js",
+    "store.js",
+    "index.d.ts",
+    "build.js",
+    "install.js",
+    "example.js",
+    "kci_vec_node.c",
+    "src/",
+    "prebuilds/",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "node-api-headers": "^1.5.0"
+  }
+}

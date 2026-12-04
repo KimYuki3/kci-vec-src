@@ -192,6 +192,7 @@ SELECT id, score FROM kci_vec_search('docs', '[0.1, ...]'::vector, 10);
 | `kci_vec.c` / `kci_vec.h` | 本体 |
 | `kci_sparse.c` | 言葉の一致の索引 (ハイブリッド検索用) |
 | `clients/python/` | Python から使う (`kci_vec`、`kci_vec.text`、`kci_vec.hybrid`) |
+| `clients/node/` | Node.js から使う (実験的。このフォルダから組み立てる。npm には未登録) |
 | `pg/` | PostgreSQL の拡張 |
 | `tests/` | 試験 |
 | `docs/quickstart_text_ja.md` | 文章の層の、最初の 10 分 |
