@@ -1,4 +1,5 @@
-/* test_knn_graph.c — kci_vec_knn_graph: the k nearest neighbours of every stored id.
+/*
+ test_knn_graph.c — kci_vec_knn_graph: the k nearest neighbours of every stored id .
  * Checked against brute force done here in double, for cosine, L2 and inner product:
  *   - ef < 0 (exact): every line holds the true k best (by score, ties allowed), best first, never the id itself
  *   - ef = 0 (the graph): the share of the true neighbours found is printed and must be high
@@ -6,7 +7,8 @@
  *   - k larger than the number of ids pads the line; deleted ids have no line and are nobody's neighbour
  *   - kci_vec_set_dedup: every id has a line, the ids that share its vector come first
  *   - an index without floats, an index that is not built, bad arguments
- * build: gcc -O2 -march=native -I. tests/test_knn_graph.c kci_vec.c -lpthread -lm -o test_knn_graph */
+ * build: gcc -O2 -march=native -I. tests/test_knn_graph.c kci_vec.c -lpthread -lm -o test_knn_graph
+ */
 #include "kci_vec.h"
 #include <math.h>
 #include <stdio.h>

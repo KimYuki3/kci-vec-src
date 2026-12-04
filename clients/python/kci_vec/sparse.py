@@ -4,14 +4,17 @@ A sparse vector is given as two arrays: the dimension numbers that are present a
 is the inner product. Use the same id for the same document as in the dense KciVec.
 
 Needs the library libkci_sparse (built from kci_sparse.c by build_kci_vec.sh, or by pip from the repo tree).
-Set KCI_SPARSE_LIB to the .dll/.so/.dylib, or place it next to this file / the repo root. A KciSparse is not
-for use from several threads at once (it holds one search context). New. No save / load yet."""
+Set KCI_SPARSE_LIB to the .dll/.so/.dylib, or place it next to this file / the repo root. Several threads may
+search one built KciSparse at once (each has its own search context); changes (add, insert, delete, build,
+...) need it to themselves. New. No save / load yet."""
 import ctypes as C
 import os
 import sys
+import threading
 import numpy as np
 
 from .hybrid import rrf, mix, choose_weight
+from . import _id1, _ids_u64, _k1, _filter_ids
 
 c_f32p = C.POINTER(C.c_float)
 c_u32p = C.POINTER(C.c_uint32)
@@ -25,7 +28,7 @@ def _make_filter(filt):
         return None
     if callable(filt):
         return _FILTER(lambda i, _ctx: 1 if filt(int(i)) else 0)
-    allowed = filt if isinstance(filt, (set, frozenset)) else set(int(x) for x in np.asarray(filt).ravel())
+    allowed = set(_filter_ids(filt).tolist())
     return _FILTER(lambda i, _ctx: 1 if int(i) in allowed else 0)
 
 
@@ -103,6 +106,12 @@ def _pairs(indices, values, dim):
     return np.ascontiguousarray(idx, dtype=np.uint32), val
 
 
+class _PerThreadS(threading.local):
+    """each thread's own search context for one KciSparse"""
+    def __init__(self):
+        self.s = None; self.gen = -1
+
+
 class KciSparse:
     """One sparse index over a vocabulary of `dim` dimensions."""
 
@@ -116,10 +125,34 @@ class KciSparse:
             raise MemoryError("kci_sparse_new failed")
         self._searcher = None
 
+    def _tinit(self):
+        d = self.__dict__
+        if "_tls" not in d:
+            d["_tls"] = _PerThreadS(); d["_sgen"] = 0; d["_slock"] = threading.Lock(); d["_alls"] = []
+
+    @property
+    def _searcher(self):
+        self._tinit(); t = self.__dict__["_tls"]
+        return t.s if t.gen == self.__dict__["_sgen"] else None
+
+    @_searcher.setter
+    def _searcher(self, s):
+        self._tinit(); t = self.__dict__["_tls"]; t.s = s; t.gen = self.__dict__["_sgen"]
+        if s:
+            with self.__dict__["_slock"]:
+                self.__dict__["_alls"].append(s)
+
+    def _free_searchers(self):
+        self._tinit()
+        with self.__dict__["_slock"]:
+            alls, self.__dict__["_alls"] = self.__dict__["_alls"], []
+            self.__dict__["_sgen"] += 1
+        for s in alls:
+            self.lib.kci_sparse_searcher_free(s)
+
     def close(self):
-        if getattr(self, "_searcher", None):
-            self.lib.kci_sparse_searcher_free(self._searcher)
-            self._searcher = None
+        if getattr(self, "_s", None):
+            self._free_searchers()
         if getattr(self, "_s", None):
             self.lib.kci_sparse_free(self._s)
             self._s = None
@@ -140,7 +173,7 @@ class KciSparse:
     def add(self, id, indices, values):
         """Add one row. A dimension given twice is summed."""
         idx, val = _pairs(indices, values, self.dim)
-        r = self.lib.kci_sparse_add(self._s, int(id), idx.ctypes.data_as(c_u32p), val.ctypes.data_as(c_f32p), len(idx))
+        r = self.lib.kci_sparse_add(self._s, _id1(id, "add"), idx.ctypes.data_as(c_u32p), val.ctypes.data_as(c_f32p), len(idx))
         if r < 0:
             raise RuntimeError("kci_sparse_add failed")
         return int(r)
@@ -149,7 +182,7 @@ class KciSparse:
         """Add one row to a built index without rebuilding; searches find it at once. Every search scores all
         rows inserted since the last build, so call build() again once `pending` is in the thousands."""
         idx, val = _pairs(indices, values, self.dim)
-        r = self.lib.kci_sparse_insert(self._s, int(id), idx.ctypes.data_as(c_u32p), val.ctypes.data_as(c_f32p), len(idx))
+        r = self.lib.kci_sparse_insert(self._s, _id1(id, "insert"), idx.ctypes.data_as(c_u32p), val.ctypes.data_as(c_f32p), len(idx))
         if r < 0:
             raise RuntimeError("kci_sparse_insert failed (call build() first)")
         return int(r)
@@ -167,6 +200,7 @@ class KciSparse:
         if ids.ndim != 1 or len(indptr) != len(ids) + 1:
             raise ValueError("indptr must have len(ids) + 1 entries")
         idx, val = _pairs(indices, data, self.dim)
+        ids = _ids_u64(ids, len(ids), "add_csr")
         if len(indptr) and (indptr[0] != 0 or indptr[-1] != len(idx) or (np.diff(indptr) < 0).any()):
             raise ValueError("indptr does not describe indices / data")
         pi, pv = idx.ctypes.data, val.ctypes.data
@@ -179,7 +213,7 @@ class KciSparse:
 
     def delete(self, id):
         """Remove the row(s) added under this id. No rebuild needed. Returns how many were removed."""
-        r = self.lib.kci_sparse_delete(self._s, int(id))
+        r = self.lib.kci_sparse_delete(self._s, _id1(id, "delete"))
         if r < 0:
             raise RuntimeError("kci_sparse_delete failed")
         return int(r)
@@ -208,9 +242,7 @@ class KciSparse:
 
     def build(self, threads=0):
         """Build the search structure over everything added. Returns the seconds it took."""
-        if self._searcher:
-            self.lib.kci_sparse_searcher_free(self._searcher)
-            self._searcher = None
+        self._free_searchers()
         secs = C.c_double(0)
         if self.lib.kci_sparse_build(self._s, int(threads), C.byref(secs)) != 0:
             raise MemoryError("kci_sparse_build failed")
@@ -231,6 +263,9 @@ class KciSparse:
         """Top k by inner product, as [(id, score)], best first. budget 0 = exact; a positive budget caps the work
         per query (larger = closer to exact) and the best `rerank` rows found (default 3k) are scored exactly.
         filter: a set / list of allowed ids or a callable id -> bool; only those rows are returned."""
+        if not getattr(self, "_s", None):
+            raise ValueError("kci_sparse: the index is closed")
+        k = _k1(k, "kci_sparse search")
         if not self.lib.kci_sparse_is_built(self._s):
             raise RuntimeError("call build() first (rows were added since the last build)")
         if k <= 0 or budget < 0:
@@ -288,6 +323,9 @@ class KciSparse:
 
     def search_blocks(self, indices, values, k=10, query_terms=8, heap_factor=1.0, neighbours=0, filter=None):
         """(see the header for this function)"""
+        if not getattr(self, "_s", None):
+            raise ValueError("kci_sparse: the index is closed")
+        k = _k1(k, "kci_sparse search")
         if not self.lib.kci_sparse_is_built(self._s):
             raise RuntimeError("call build() first (rows were added since the last build)")
         if not self.lib.kci_sparse_has_blocks(self._s):

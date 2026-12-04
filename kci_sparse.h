@@ -73,11 +73,10 @@ void               kci_sparse_searcher_free(KciSparseSearcher *S);
 typedef int (*KciSparseFilter)(uint64_t id, void *ctx);
 void kci_sparse_searcher_set_filter(KciSparseSearcher *S, KciSparseFilter fn, void *ctx);
 
-/* Exact top-k by inner product. Fills out_ids[0..ret) and (if non-NULL)
- * out_scores[], best first; equal scores come in the order the rows were
- * added. Only rows that share a dimension with the query are returned, so ret
- * may be < k. Returns -1 on bad args / not built / a searcher older than the
- * last build. */
+/* Exact top-k by inner product. Fills out_ids[0..ret) and (if non-NULL) out_scores[], best first; equal scores
+ * come in the order the rows were added. Only rows that share a dimension with the query are returned, so ret may
+ * be < k. Returns -1 on bad args / not built / a searcher older than the last build. With negative weights a row
+ * that shares a dimension can score below 0 and is still returned, while a row that shares none (score 0) is not. */
 int kci_sparse_search_exact(KciSparseSearcher *S, const uint32_t *qidx, const float *qval, int qnnz,
                             int k, uint64_t *out_ids, float *out_scores);
 

@@ -44,7 +44,7 @@ import io, json, math, os, re, sys, time, unicodedata, zlib
 from collections import namedtuple, Counter
 import numpy as np
 
-from . import KciVec
+from . import KciVec, _k1, _filter_ids, _id1
 from .sparse import KciSparse, seal, unseal
 from .hybrid import mix, choose_weight, tokenize
 
@@ -303,7 +303,7 @@ class TextIndex:
         if ids is None:
             ids = list(range(self._next, self._next + len(texts)))
         else:
-            ids = [int(i) for i in ids]
+            ids = [_id1(i, "TextIndex add") for i in ids]
             if len(ids) != len(texts): raise ValueError("add: one id per text")
             if any(i < 0 for i in ids) or len(set(ids)) != len(ids): raise ValueError("add: ids must be distinct whole numbers >= 0")
         clash = [i for i in ids if i in self._ids]
@@ -387,7 +387,7 @@ class TextIndex:
         if filter is None: return None
         rows = self._rows
         if callable(filter): return lambda r: bool(filter(rows[r][0]))
-        return [r for d in filter for r in self._doc_rows.get(int(d), ())]
+        return [r for d in _filter_ids(filter, "TextIndex filter").tolist() for r in self._doc_rows.get(d, ())]
 
     def _texts_of(self, lst, depth):
         """a list of parts, best first -> (the list of texts, each once at its best part; text id -> that part)"""
@@ -481,6 +481,7 @@ class TextIndex:
         the best select_from texts (after rerank, or of the merged order), the ones it names go first in its order,
         the rest follow as they were. Positions out of range or named twice are ignored."""
         if not isinstance(query, str): raise TypeError("search: the question must be a string")
+        k = _k1(k, "TextIndex search")
         if not self._ids: return []
         if not self._built: self.build()
         if rerank is not None:

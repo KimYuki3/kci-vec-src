@@ -3,6 +3,7 @@ import re, sys, os, tempfile, traceback
 src = open(sys.argv[1], encoding="utf-8").read()
 skip_text = len(sys.argv) > 2 and sys.argv[2] == "notext"
 blocks = re.findall(r"```python\n(.*?)```", src, flags=re.S)
+sys.path.insert(0, os.getcwd())   # the package in the folder it is run from, not an installed one
 os.chdir(tempfile.mkdtemp(prefix="apidoc_"))
 ns = {}; ok = 0
 for i, b in enumerate(blocks):

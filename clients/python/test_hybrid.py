@@ -54,5 +54,20 @@ check(h[0][0] == 1 and h[0][3] == 1, f"hybrid: exact code wins the fusion: {h[0]
 check(all(len(x) == 4 for x in h), "hybrid result shape (id, fused, vec_rank, bm25_rank)")
 h2 = hybrid_search(v, bm, q, "KX-204B", k=3, filter={0, 2, 3})
 check(all(i in {0, 2, 3} for i, *_ in h2), "hybrid honours a set filter on both sides")
+f = rrf([[(8, 0), (7, 0), (8, 0)], [(7, 0), (8, 0)]], k=2)
+check([i for i, *_ in f] == [7, 8] and f[1][2] == [1, 2], f"rrf counts a repeated id once, at its best rank ({f})")
+
+from kci_vec.hybrid import mix
+def refused(f):
+    try: f(); return False
+    except ValueError: return True
+LL = [[(i, 1.0 - i / 10) for i in range(6)], [(i, 1.0 - i / 20) for i in range(3, 9)]]
+check(refused(lambda: rrf(LL, k=-1)) and refused(lambda: mix(LL, k=-1)) and refused(lambda: rrf(LL, k=2.7)) and len(rrf(LL, k=4.0)) == 4,
+      "rrf / mix refuse k=-1 and 2.7, take 4.0")
+from kci_vec.text import TextIndex, CharBM25
+tx = TextIndex(lang="ja", mode="sparse", sparse=CharBM25(), verbose=False)
+tx.add([f"apple banana {i} cherry " * (i + 1) for i in range(8)]); tx.build()
+check(refused(lambda: tx.search("apple", k=-1)) and len(tx.search("apple", k=5)) == 5, "TextIndex.search refuses k=-1")
+
 print("ALL PASS" if fails == 0 else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

@@ -55,6 +55,26 @@ def _dist(metric, scores):
     return np.sqrt(np.maximum(scores, 0.0)).astype(np.float32)
 
 
+def _redo(X, Q, ind, dist, metric, first=0):
+    """The distances of Q[i] to the rows X[ind[i]] computed again from the rows themselves in float64, and each line
+    put in that order (columns from `first` on)."""
+    l2 = metric != "cosine"
+    for a in range(0, len(ind), 2048):
+        idx = ind[a:a + 2048, first:]
+        A = X[idx].astype(np.float64); q = Q[a:a + 2048].astype(np.float64)[:, None, :]
+        if l2:
+            d = ((A - q) ** 2).sum(axis=2)
+            if metric != "sqeuclidean": d = np.sqrt(d)
+        else:
+            na = np.sqrt((A * A).sum(axis=2)); nq = np.sqrt((q * q).sum(axis=2))
+            den = na * nq
+            d = np.where(den > 0, 1.0 - (A * q).sum(axis=2) / np.where(den > 0, den, 1.0), dist[a:a + 2048, first:])   # a row of zeros: as the index said
+            d = np.maximum(d, 0.0)
+        o = np.argsort(d, axis=1, kind="stable")
+        ind[a:a + 2048, first:] = np.take_along_axis(idx, o, axis=1)
+        dist[a:a + 2048, first:] = np.take_along_axis(d, o, axis=1).astype(np.float32)
+
+
 def _index(X, metric, M, efc, threads):
     v = KciVec(X.shape[1], M=M, efc=efc, rerank=200, metric=_METRICS[metric], dedup=True)
     try:
@@ -66,8 +86,9 @@ def _index(X, metric, M, efc, threads):
     return v
 
 
-def _graph(v, n, k, metric, exact, ef, threads, include_self):
+def _graph(v, X, k, metric, exact, ef, threads, include_self):
     """(indices, distances) [n, k] in the order of the rows; with include_self the row itself is the first column"""
+    n = len(X)
     kk = k - 1 if include_self else k
     ind = np.empty((n, k), dtype=np.int64); dist = np.empty((n, k), dtype=np.float32)
     if include_self:
@@ -77,6 +98,7 @@ def _graph(v, n, k, metric, exact, ef, threads, include_self):
         if len(own) != n or (nb < 0).any():
             raise RuntimeError("knn_graph: the index did not answer for every row")
         ind[own, k - kk:] = nb; dist[own, k - kk:] = _dist(metric, sc)
+        _redo(X, X, ind, dist, metric, first=k - kk)
     return ind, dist
 
 
@@ -99,7 +121,7 @@ def knn_graph(X, k=15, metric="cosine", exact=None, include_self=False, ef=None,
         raise ValueError(f"knn_graph: k = {k} is more than the other rows there are ({n} rows)")
     v = _index(X, metric, M, efc, threads)
     try:
-        return _graph(v, n, int(k), metric, exact, ef, threads, include_self)
+        return _graph(v, X, int(k), metric, exact, ef, threads, include_self)
     finally:
         v.close()
 
@@ -139,7 +161,7 @@ class KciVecTransformer(BaseEstimator, TransformerMixin):
         if old is not None:
             old.close()
         self.index_ = _index(X, self.metric, self.M, self.efc, self.threads)
-        self.n_samples_fit_ = len(X); self.n_features_in_ = X.shape[1]
+        self.n_samples_fit_ = len(X); self.n_features_in_ = X.shape[1]; self._fit_X = X     # the rows: distances are computed from them
         return X
 
     def fit(self, X, y=None):
@@ -148,7 +170,7 @@ class KciVecTransformer(BaseEstimator, TransformerMixin):
 
     def fit_transform(self, X, y=None):
         X = self._fit(X)
-        ind, dist = _graph(self.index_, len(X), self.n_neighbors + 1, self.metric, self.exact, self.ef, self.threads, True)
+        ind, dist = _graph(self.index_, X, self.n_neighbors + 1, self.metric, self.exact, self.ef, self.threads, True)
         return self._csr(ind, dist, len(X))
 
     def transform(self, X):
@@ -160,8 +182,10 @@ class KciVecTransformer(BaseEstimator, TransformerMixin):
         ids, sc = self.index_.search_many(X, k=self.n_neighbors + 1)
         if (ids < 0).any():
             raise RuntimeError("KciVecTransformer.transform: the index returned fewer neighbours than asked")
-        return self._csr(ids, _dist(self.metric, sc), self.n_samples_fit_)
+        dist = _dist(self.metric, sc)
+        _redo(self._fit_X, X, ids, dist, self.metric)
+        return self._csr(ids, dist, self.n_samples_fit_)
 
     def __getstate__(self):             # the index is a C object: it is left out of a pickle / a clone; fit again
-        d = dict(self.__dict__); d.pop("index_", None)
+        d = dict(self.__dict__); d.pop("index_", None); d.pop("_fit_X", None)
         return d

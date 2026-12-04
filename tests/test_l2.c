@@ -323,6 +323,30 @@ static void lengths_far_apart(void){
     kci_vec_searcher_free(sc_); kci_vec_searcher_free(so); kci_vec_free(c); kci_vec_free(o); free(X); free(Q);
 }
 
+static double far_u(uint64_t *s){ *s^=*s<<13; *s^=*s>>7; *s^=*s<<17; return (double)(*s>>11)*(1.0/9007199254740992.0); }
+static void one_far_row(void){
+    int miss=0, miss_loaded=0; static float X[4002][8]; uint64_t ids[4002];
+    for(int r=0;r<120;r++){ uint64_t s=0x9E3779B97F4A7C15ull*(uint64_t)(r+1); int n=0;
+        for(int i=1;i<=4000;i++){ if(i==12) continue; for(int d=0;d<8;d++) X[n][d]=(float)((far_u(&s)-0.5)*(1+(i%7))); ids[n++]=(uint64_t)i; }
+        memcpy(X[n],X[10],sizeof X[n]); ids[n++]=90011; for(int d=0;d<8;d++) X[n][d]=6; ids[n++]=90012;
+        double mx=0; for(int i=0;i<n;i++){ double a=0; for(int d=0;d<8;d++) a+=(double)X[i][d]*X[i][d]; if(a>mx) mx=a; }
+        KciVec *v=kci_vec_new_l2(8,0,0,(float)(sqrt(mx)*1.0001)); kci_vec_keep_float(v,1);
+        for(int i=0;i<n;i++) kci_vec_add(v,ids[i],X[i]);
+        if(kci_vec_build_ivf(v,16,4)!=0){ CHECK(0, "far row: build_ivf"); kci_vec_free(v); continue; }
+        float q[8]; for(int d=0;d<8;d++) q[d]=6;
+        KciVecSearcher *t=kci_vec_searcher_new(v); uint64_t o=0; float sc=0;
+        if(kci_vec_search_ivf(t,q,1,16,200,&o,&sc)!=1 || o!=90012) miss++;
+        kci_vec_searcher_free(t);
+        if(r<20){ const char *p="_test_l2_far.kv"; KciVec *w=NULL;
+            if(kci_vec_save(v,p,NULL,0)==0) w=kci_vec_load(p,NULL,0);
+            if(w){ t=kci_vec_searcher_new(w); if(kci_vec_search_ivf(t,q,1,16,200,&o,&sc)!=1 || o!=90012) miss_loaded++;
+                kci_vec_searcher_free(t); kci_vec_free(w); } else miss_loaded++;
+            remove(p); }
+        kci_vec_free(v); }
+    CHECK(miss==0, "far row: the query that is the long vector finds it, lists all probed, shortlist 200 (missed %d / 120)", miss);
+    CHECK(miss_loaded==0, "far row: also after save / load (missed %d / 20)", miss_loaded);
+}
+
 int main(void){
     CHECK(kci_vec_new_l2(0,16,200,0)==NULL && kci_vec_new_l2(8,16,200,-1)==NULL && kci_vec_new_l2(8,16,200,NAN)==NULL
           && kci_vec_new_l2(8,16,200,INFINITY)==NULL, "bad args refused");
@@ -336,6 +360,7 @@ int main(void){
     run_dim(32, 0.05, 20);
     far_from_origin();
     lengths_far_apart();
+    one_far_row();
     printf(g_fail ? "FAILED\n" : "PASSED\n");
     return g_fail;
 }

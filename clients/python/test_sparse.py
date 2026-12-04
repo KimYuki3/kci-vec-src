@@ -121,6 +121,7 @@ check(sp.delete(777) == 1 and len(sp) == n0, "delete the inserted row")
 check(raises(ValueError, lambda: sp.add(1, [DIM], [1.0])), "dimension >= dim refused")
 check(raises(ValueError, lambda: sp.add(1, [-1], [1.0])), "negative dimension refused")
 check(raises(ValueError, lambda: sp.add(1, [1], [float("nan")])), "NaN refused")
+check(raises(ValueError, lambda: sp.search([1], [1.0], k=-1)) and raises(ValueError, lambda: sp.search([1], [1.0], k=1.5)), "k -1 and 1.5 refused")
 check(raises(ValueError, lambda: sp.add(1, [1, 2], [1.0])), "length mismatch refused")
 check(raises(ValueError, lambda: sp.add(1, [1.5], [1.0])), "non-integer dimension refused")
 check(raises(ValueError, lambda: sp.add_csr([1, 2], [0, 1], [1], [1.0])), "bad indptr refused")
@@ -209,6 +210,21 @@ for bad in (lambda: unseal(blob, "pass phrasf"), lambda: unseal(blob[:-1], "pass
     except RuntimeError:
         pass
 print("ok   seal / unseal")
+
+_c = KciSparse(10); _c.add(1, [1], [1.0]); _c.build(); _c.close()
+try:
+    _c.search([1], [1.0], k=1); raise SystemExit("search after close() was not refused")
+except ValueError as e:
+    assert "closed" in str(e), e
+print("ok   search after close()")
+
+for _bad in (lambda s: s.add(-5, [1], [1.0]), lambda s: s.add(2 ** 64, [1], [1.0]), lambda s: s.add(0.5, [1], [1.0]),
+             lambda s: s.add_csr(np.array([-3, 4]), np.array([0, 1, 2]), np.array([1, 1]), np.array([1.0, 3.0], np.float32))):
+    try:
+        _bad(KciSparse(10)); raise SystemExit("a sparse id outside 0 .. 2**64 - 1 was not refused")
+    except ValueError:
+        pass
+print("ok   sparse ids outside 0 .. 2**64 - 1 refused")
 
 print("test_sparse.py:", "all OK" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

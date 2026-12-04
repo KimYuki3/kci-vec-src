@@ -74,6 +74,7 @@ typedef struct {
     int metric;
     float *ins_n2;                          /* |x|^2 of every pending insert (ins_vecs: the vectors as given, every metric) */
     int64 *excl;                            /* sorted ids to drop from the image's answer: deleted or re-inserted */
+    int udim;
 } KvEntry;
 static KvEntry kv_cache[KV_MAXIDX];
 static int kv_ncache = 0;
@@ -292,6 +293,29 @@ static void kv_entry_drop(KvEntry *e){
     *e = kv_cache[--kv_ncache];
 }
 
+static bool kv_has_col(FunctionCallInfo fcinfo, const char *col){
+    char *sql = psprintf("SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = '%s'::pg_catalog.regclass AND attname = %s AND NOT attisdropped",
+                         kv_tbl(fcinfo, "kci_vec_index"), quote_literal_cstr(col));
+    return SPI_execute(sql, true, 1) == SPI_OK_SELECT && SPI_processed == 1;
+}
+static int kv_catalog_dim(FunctionCallInfo fcinfo, const char *name, int *metric){
+    int dim = 0;
+    if(metric) *metric = 0;
+    if(SPI_connect() != SPI_OK_CONNECT) ereport(ERROR, (errmsg("kci_vec: SPI_connect failed")));
+    if(kv_has_col(fcinfo, "dim")){
+        Oid at[1] = { TEXTOID }; Datum av[1] = { CStringGetTextDatum(name) };
+        char *sql = psprintf("SELECT dim, metric FROM %s WHERE name = $1", kv_tbl(fcinfo, "kci_vec_index"));
+        if(SPI_execute_with_args(sql, 1, at, av, NULL, true, 1) == SPI_OK_SELECT && SPI_processed == 1){
+            bool isnull; Datum d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+            if(!isnull) dim = DatumGetInt32(d);
+            if(metric){ char *m = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);
+                *metric = m && strcmp(m, "l2") == 0 ? 1 : m && strcmp(m, "ip") == 0 ? 2 : 0; }
+        }
+    }
+    SPI_finish();
+    return dim;
+}
+
 static bool kv_catalog(FunctionCallInfo fcinfo, const char *name, int64 *img, bool *tracked, bool pending, int64 *pmax, int64 *pcount){
     bool found = false;
     Oid at[1] = { TEXTOID }; Datum av[1] = { CStringGetTextDatum(name) };
@@ -397,6 +421,7 @@ static KvEntry *kv_get_ex(FunctionCallInfo fcinfo, const char *name, bool *pendi
     e->st = st; e->img = img;
     if(!read_cat){ int64 i2; kv_catalog(fcinfo, name, &i2, &tracked, false, NULL, NULL); }
     e->tracked = tracked;
+    e->udim = kv_catalog_dim(fcinfo, name, NULL);
     e->gen_p = sl ? &sl->gen : NULL; e->img_p = sl ? &sl->img : NULL;
     INSTR_TIME_SET_CURRENT(e->polled);
     if(pending_polled) *pending_polled = false;        /* just attached: the pending cache is empty, the search replays */
@@ -455,6 +480,55 @@ static int32 *kv_map_slot(KvMap *m, int64 k){ uint32 h = (uint32)(((uint64)k * 0
     while(m->val[h] >= 0 && m->key[h] != k) h = (h + 1) & m->mask;
     m->key[h] = k; return &m->val[h]; }
 
+typedef struct { int64 *ins_ids; const float **ins_x; int *ins_len; int nins; int64 *excl; int nexcl; bool trunc; } KvNet;
+static void kv_pending_net(SPITupleTable *tt, uint64 n, int dim, KvNet *o){
+    KvMap map; uint64 i;
+    int nst = 0, nent = 0;
+    int64 *sid = palloc(sizeof(int64) * (n + 1)); int32 *last = palloc(sizeof(int32) * (n + 1)); bool *gone = palloc(n + 1);
+    int32 *prev = palloc(sizeof(int32) * (n + 1)); bool *alive = palloc(n + 1); const float **ex = palloc(sizeof(float*) * (n + 1));
+    int *elen = palloc(sizeof(int) * (n + 1));
+    memset(o, 0, sizeof *o);
+    kv_map_init(&map, (uint32)n);
+    for(i = 0; i < n; i++){
+        HeapTuple t = tt->vals[i]; TupleDesc td = tt->tupdesc;
+        bool n1, n2, n3;
+        char op = DatumGetChar(SPI_getbinval(t, td, 1, &n1));
+        int64 id = DatumGetInt64(SPI_getbinval(t, td, 2, &n2));
+        Datum dv = SPI_getbinval(t, td, 3, &n3);
+        int32 *slot, s, e;
+        const float *x = NULL; int len = 0; bool bad = false;
+        if(n1 || n2) continue;
+        if(op == 'T'){ int j; for(j = 0; j < nent; j++) alive[j] = false; for(j = 0; j < nst; j++) gone[j] = true; o->trunc = true; continue; }
+        if(!n3){
+            x = kv_array_floats(DatumGetArrayTypeP(dv), &len);
+            bad = len > dim || len < dim - 3;
+        }
+        slot = kv_map_slot(&map, id);
+        if(*slot < 0){ *slot = nst; sid[nst] = id; last[nst] = -1; gone[nst] = false; nst++; }
+        s = *slot;
+        if(op == 'I' && x && !bad){
+            prev[nent] = last[s]; alive[nent] = true; ex[nent] = x; elen[nent] = len; last[s] = nent; nent++;
+        } else if(op == 'D' && x){                      /* the row with this vector goes: an inserted one, else the image's */
+            for(e = last[s]; e >= 0; e = prev[e])
+                if(alive[e] && elen[e] == len && memcmp(ex[e], x, sizeof(float) * len) == 0) break;
+            if(e >= 0) alive[e] = false; else gone[s] = true;
+        } else {
+            for(e = last[s]; e >= 0; e = prev[e]) alive[e] = false;
+            gone[s] = true;
+        }
+    }
+    o->ins_ids = palloc(sizeof(int64) * (nst + 1)); o->ins_x = palloc(sizeof(float*) * (nst + 1)); o->ins_len = palloc(sizeof(int) * (nst + 1));
+    o->excl = palloc(sizeof(int64) * (nst + 1));
+    for(i = 0; i < (uint64)nst; i++){
+        int32 e;
+        for(e = last[i]; e >= 0 && !alive[e]; e = prev[e]) ;
+        if(e >= 0){ o->ins_ids[o->nins] = sid[i]; o->ins_x[o->nins] = ex[e]; o->ins_len[o->nins] = elen[e]; o->nins++; }
+        if(e >= 0 || gone[i]) o->excl[o->nexcl++] = sid[i];
+    }
+    if(o->nexcl > 1) qsort(o->excl, o->nexcl, sizeof(int64), kv_cmp_i64);
+    pfree(sid); pfree(last); pfree(gone); pfree(prev); pfree(alive); pfree(ex); pfree(elen); pfree(map.key); pfree(map.val);
+}
+
 /* replay kci_vec_pending for this index into e: inserted vectors (unit, padded to dim) and the ids to exclude */
 static void kv_pending_load(FunctionCallInfo fcinfo, KvEntry *e, int64 pmax){
     int dim = kci_vec_dim(e->v), dim16 = (dim + 15) & ~15;
@@ -463,60 +537,27 @@ static void kv_pending_load(FunctionCallInfo fcinfo, KvEntry *e, int64 pmax){
     char *sql = psprintf("SELECT op, id, v FROM %s WHERE name = $1 ORDER BY seq", kv_tbl(fcinfo, "kci_vec_pending"));
     uint64 i, n;
     MemoryContext old;
-    KvMap map; int64 *ids; float *vecs; bool *live; int nins = 0;
-    int64 *dels; int ndel = 0;
+    KvNet net;
 
     kv_pending_clear(e);
     if(SPI_connect() != SPI_OK_CONNECT) ereport(ERROR, (errmsg("kci_vec: SPI_connect failed")));
     if(SPI_execute_with_args(sql, 1, at, av, NULL, true, 0) != SPI_OK_SELECT) ereport(ERROR, (errmsg("kci_vec: reading kci_vec_pending failed")));
     n = SPI_processed;
     old = MemoryContextSwitchTo(e->pctx);
-    kv_map_init(&map, (uint32)n);
-    ids = palloc(sizeof(int64) * (n + 1)); vecs = palloc(sizeof(float) * dim16 * (n + 1)); live = palloc(n + 1);
-    dels = palloc(sizeof(int64) * (n + 1));
-    for(i = 0; i < n; i++){
-        HeapTuple t = SPI_tuptable->vals[i]; TupleDesc td = SPI_tuptable->tupdesc;
-        bool n1, n2, n3;
-        char op = DatumGetChar(SPI_getbinval(t, td, 1, &n1));
-        int64 id = DatumGetInt64(SPI_getbinval(t, td, 2, &n2));
-        Datum dv = SPI_getbinval(t, td, 3, &n3);
-        int32 *slot;
-        if(n1 || n2) continue;
-        if(op == 'T'){
-            int j; for(j = 0; j < nins; j++) live[j] = false;
-            ndel = 0; e->trunc = true; continue; }
-        slot = kv_map_slot(&map, id);
-        if(op == 'I' && !n3){
-            int len; const float *x = kv_array_floats(DatumGetArrayTypeP(dv), &len);
-            float *dst;
-            if(len > dim || len < dim - 3) ereport(ERROR, (errmsg("kci_vec: pending vector of %d dims for an index of %d dims (id " INT64_FORMAT ")", len, dim, id)));
-            if(*slot < 0){ *slot = nins; ids[nins] = id; nins++; }
-            dst = vecs + (size_t)(*slot) * dim16;
-            memset(dst, 0, sizeof(float) * dim16); memcpy(dst, x, sizeof(float) * len);
-            live[*slot] = true;
-        } else {                                        /* 'D' (or an insert without a vector): gone */
-            if(*slot >= 0) live[*slot] = false;
-            dels[ndel++] = id;
-        }
-    }
-    /* excluded from the image's answer: every id touched (deleted, or inserted again); kept inserts: the live ones */
-    e->excl = palloc(sizeof(int64) * (ndel + nins + 1));
-    e->nexcl = 0;
-    for(i = 0; i < (uint64)ndel; i++) e->excl[e->nexcl++] = dels[i];
-    for(i = 0; i < (uint64)nins; i++) e->excl[e->nexcl++] = ids[i];
-    if(e->nexcl){ int w = 1, r; qsort(e->excl, e->nexcl, sizeof(int64), kv_cmp_i64);
-        for(r = 1; r < e->nexcl; r++) if(e->excl[r] != e->excl[w-1]) e->excl[w++] = e->excl[r];
-        e->nexcl = w; }
-    e->ins_ids = palloc(sizeof(int64) * (nins + 1)); e->ins_vecs = palloc(sizeof(float) * dim16 * (nins + 4));   /* +4: the last group of 4 may read past nins */
-    memset(e->ins_vecs + (size_t)nins * dim16, 0, sizeof(float) * dim16 * 4);
+    kv_pending_net(SPI_tuptable, n, dim, &net);
+    if(net.trunc) e->trunc = true;
+    /* excluded from the image's answer: the ids whose image row is gone or replaced; kept inserts: the live ones */
+    e->excl = net.excl; e->nexcl = net.nexcl;
+    e->ins_ids = palloc(sizeof(int64) * (net.nins + 1)); e->ins_vecs = palloc(sizeof(float) * dim16 * (net.nins + 4));   /* +4: the last group of 4 may read past nins */
+    memset(e->ins_vecs, 0, sizeof(float) * dim16 * (net.nins + 4));
     e->nins = 0; e->dim16 = dim16; e->metric = metric;
-    e->ins_n2 = palloc0(sizeof(float) * (nins + 4));
-    for(i = 0; i < (uint64)nins; i++) if(live[i]){
-        const float *src = vecs + i * dim16; double nn = 0; int d;
-        for(d = 0; d < dim; d++) nn += (double)src[d] * src[d];
+    e->ins_n2 = palloc0(sizeof(float) * (net.nins + 4));
+    for(i = 0; i < (uint64)net.nins; i++){
+        const float *src = net.ins_x[i]; double nn = 0; int d;
+        for(d = 0; d < net.ins_len[i]; d++) nn += (double)src[d] * src[d];
         e->ins_n2[e->nins] = (float)nn;
-        e->ins_ids[e->nins] = ids[i]; memcpy(e->ins_vecs + (size_t)e->nins * dim16, src, sizeof(float) * dim16); e->nins++; }
-    pfree(ids); pfree(vecs); pfree(live); pfree(dels); pfree(map.key); pfree(map.val);
+        e->ins_ids[e->nins] = net.ins_ids[i]; memcpy(e->ins_vecs + (size_t)e->nins * dim16, src, sizeof(float) * net.ins_len[i]); e->nins++; }
+    pfree(net.ins_ids); pfree(net.ins_x); pfree(net.ins_len);
     MemoryContextSwitchTo(old);
     SPI_finish();
     e->pmax = pmax; e->pcount = (int64)n; e->loaded_pmax = pmax; e->loaded_pcount = (int64)n;
@@ -580,11 +621,12 @@ static void kv_topk_push(int64 *ids, float *sc, int *n, int k, int64 id, float s
  * image; with pending rows seen under the same snapshot deleted afterwards (seqs: int8[] datum, 0 = none).
  * Returns the rows indexed. Called with SPI connected. */
 static int64 kv_build_image(const char *path, Oid relid, const char *idcol, const char *veccol,
-                            int nlist, int threads, int iters, int64 sample, int metric, double *secs){
+                            int nlist, int threads, int iters, int64 sample, int metric, double *secs, int *out_dim){
     char *relname = DatumGetCString(DirectFunctionCall1(regclassout, ObjectIdGetDatum(relid)));
     char *sql = psprintf("SELECT (%s)::int8, (%s)::float4[] FROM %s", quote_identifier(idcol), quote_identifier(veccol), relname);
     KciVec *v = NULL; float *buf = NULL;
     int dim = 0, pdim = 0; int64 count = 0;
+    int64 *ids = NULL; Size idcap = 0;
     Portal portal;
     float max_norm = 0;
     instr_time t0, t1;
@@ -639,8 +681,18 @@ static int64 kv_build_image(const char *path, Oid relid, const char *idcol, cons
                 }
                 if(len != dim) ereport(ERROR, (errmsg("kci_vec: vector of %d dims in a table of %d dims (id " INT64_FORMAT ")", len, dim, DatumGetInt64(did))));
                 memcpy(buf, x, sizeof(float) * dim);
+                {   int d; double nn = 0;
+                    for(d = 0; d < dim; d++){ if(!isfinite(x[d])) ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("kci_vec: the vector of id " INT64_FORMAT " in %s has a NaN or an infinity (number %d)", DatumGetInt64(did), relname, d + 1)));
+                        nn += (double)x[d] * x[d]; }
+                    if(metric == 0 && !(nn > 0)) ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("kci_vec: the vector of id " INT64_FORMAT " in %s is all zeros: it has no direction for a cosine index", DatumGetInt64(did), relname)));
+                }
                 if(kci_vec_add(v, (uint64_t)DatumGetInt64(did), buf) < 0)
                     ereport(ERROR, (errmsg("kci_vec: kci_vec_add failed at id " INT64_FORMAT " (zero vector, or out of memory)", DatumGetInt64(did))));
+                if((Size)count >= idcap){
+                    idcap = idcap ? idcap * 2 : 65536;
+                    ids = ids ? (int64*)repalloc_huge(ids, idcap * sizeof(int64)) : (int64*)MemoryContextAllocHuge(CurrentMemoryContext, idcap * sizeof(int64));
+                }
+                ids[count] = DatumGetInt64(did);
                 count++;
             }
             SPI_freetuptable(SPI_tuptable);
@@ -648,6 +700,16 @@ static int64 kv_build_image(const char *path, Oid relid, const char *idcol, cons
         }
         SPI_cursor_close(portal);
         if(!v) ereport(ERROR, (errmsg("kci_vec: no rows in %s", relname)));
+        if(count > 1){
+            int64 r;
+            qsort(ids, (size_t)count, sizeof(int64), kv_cmp_i64);
+            for(r = 1; r < count; r++)
+                if(ids[r] == ids[r-1])
+                    ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
+                        errmsg("kci_vec: id " INT64_FORMAT " is in more than one row of %s (column %s)", ids[r], relname, idcol),
+                        errhint("The index keeps one vector per id: use a column with no repeats, such as the primary key.")));
+        }
+        if(ids){ pfree(ids); ids = NULL; }
         if(kci_vec_build_ivf(v, nlist, threads) != 0)
             ereport(ERROR, (errmsg("kci_vec: kci_vec_build_ivf failed (out of memory?)")));
         if(kci_vec_image_save(v, path) != 0)
@@ -662,6 +724,7 @@ static int64 kv_build_image(const char *path, Oid relid, const char *idcol, cons
     kci_vec_free(v);
     INSTR_TIME_SET_CURRENT(t1); INSTR_TIME_SUBTRACT(t1, t0);
     if(secs) *secs = INSTR_TIME_GET_DOUBLE(t1);
+    if(out_dim) *out_dim = dim;
     return count;
 }
 
@@ -682,27 +745,19 @@ static int64 kv_refresh_diff(FunctionCallInfo fcinfo, const char *name, const ch
         Oid at[1] = { TEXTOID }; Datum av[1] = { CStringGetTextDatum(name) };
         char *sql = psprintf("SELECT op, id, v FROM %s WHERE name = $1 ORDER BY seq", kv_tbl(fcinfo, "kci_vec_pending"));
         float *buf = (float*)palloc0(sizeof(float) * dim);
-        uint64 i, n;
+        uint64 n; int j;
+        KvNet net;
         if(SPI_execute_with_args(sql, 1, at, av, NULL, true, 0) != SPI_OK_SELECT) ereport(ERROR, (errmsg("kci_vec: reading kci_vec_pending failed")));
         n = SPI_processed;
-        for(i = 0; i < n; i++){
-            HeapTuple t = SPI_tuptable->vals[i]; TupleDesc td = SPI_tuptable->tupdesc;
-            bool n1, n2, n3;
-            char op = DatumGetChar(SPI_getbinval(t, td, 1, &n1));
-            int64 id = DatumGetInt64(SPI_getbinval(t, td, 2, &n2));
-            Datum dv = SPI_getbinval(t, td, 3, &n3);
-            if(n1 || n2) continue;
-            kci_vec_delete(w, (uint64_t)id);                 /* -1 when the id is not in the image: fine */
-            if(op == 'I' && !n3){
-                int len; const float *x = kv_array_floats(DatumGetArrayTypeP(dv), &len);
-                if(len > dim || len < dim - 3) ereport(ERROR, (errmsg("kci_vec: pending vector of %d dims for an index of %d dims (id " INT64_FORMAT ")", len, dim, id)));
-                memset(buf, 0, sizeof(float) * dim); memcpy(buf, x, sizeof(float) * len);
-                if(kci_vec_insert(w, (uint64_t)id, buf) < 0){
-                    if(kci_vec_metric(w) != 0){ too_long = true; break; }
-                    ereport(ERROR, (errmsg("kci_vec: kci_vec_insert failed at id " INT64_FORMAT " (zero vector, no floats in the image, or out of memory)", id)));
-                }
+        kv_pending_net(SPI_tuptable, n, dim, &net);
+        for(j = 0; j < net.nexcl; j++) kci_vec_delete(w, (uint64_t)net.excl[j]);   /* -1 when the id is not in the image: fine */
+        for(j = 0; j < net.nins; j++){
+            memset(buf, 0, sizeof(float) * dim); memcpy(buf, net.ins_x[j], sizeof(float) * net.ins_len[j]);
+            if(kci_vec_insert(w, (uint64_t)net.ins_ids[j], buf) < 0){
+                if(kci_vec_metric(w) != 0){ too_long = true; break; }
+                ereport(ERROR, (errmsg("kci_vec: kci_vec_insert failed at id " INT64_FORMAT " (zero vector, no floats in the image, or out of memory)", net.ins_ids[j])));
             }
-            if((i & 4095) == 4095) CHECK_FOR_INTERRUPTS();
+            if((j & 4095) == 4095) CHECK_FOR_INTERRUPTS();
         }
         SPI_freetuptable(SPI_tuptable);
         *applied = (int64)n;
@@ -771,7 +826,8 @@ static bool kv_has_metric(FunctionCallInfo fcinfo){
 static int64 kv_do_build(FunctionCallInfo fcinfo, const char *name, Oid relid, const char *idcol, const char *veccol,
                          int nlist, int threads, int iters, int64 sample, int metric, bool is_refresh, bool full){
     int64 count = -1, applied = 0, full_rows = 0, cat_rows = 0, old_img = 0, img; int nseq; Datum seqs; double secs = 0;
-    bool tracked = false, diff = false, has_metric;
+    bool tracked = false, diff = false, has_metric, has_dim;
+    int udim = 0;
     char *path, *oldpath = NULL;
     kv_check_name(name);
     if(RecoveryInProgress()) ereport(ERROR, (errmsg("kci_vec: cannot build or refresh on a standby (read only)"), errhint("Build on the primary; kci_vec_materialize makes this server's copy.")));
@@ -780,7 +836,7 @@ static int64 kv_do_build(FunctionCallInfo fcinfo, const char *name, Oid relid, c
         SPI_execute_with_args("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1)::bigint)", 1, at, av, NULL, false, 0); }
     {   Oid at[1] = { TEXTOID }; Datum av[1] = { CStringGetTextDatum(name) };
         char *sql; bool isnull; int rc;
-        has_metric = kv_has_metric(fcinfo);
+        has_metric = kv_has_metric(fcinfo); has_dim = kv_has_col(fcinfo, "dim");
         if(!has_metric && metric != 0) ereport(ERROR, (errmsg("kci_vec: metric '%s' needs extension version 0.3", kv_metric_name(metric)), errhint("Run ALTER EXTENSION kci_vec_pg UPDATE first.")));
         sql = psprintf("SELECT rel, id_col, vec_col, nlist, train_iters, train_sample, tracked, full_rows, rows, img%s FROM %s WHERE name = $1", has_metric ? ", metric" : "", kv_tbl(fcinfo, "kci_vec_index"));
         rc = SPI_execute_with_args(sql, 1, at, av, NULL, true, 1);
@@ -811,7 +867,7 @@ static int64 kv_do_build(FunctionCallInfo fcinfo, const char *name, Oid relid, c
             diff = count >= 0;
         }
     }
-    if(!diff) count = kv_build_image(path, relid, idcol, veccol, nlist, threads, iters, sample, metric, &secs);
+    if(!diff) count = kv_build_image(path, relid, idcol, veccol, nlist, threads, iters, sample, metric, &secs, &udim);
     kv_publish(name, img, path, oldpath);                       /* at commit: the slot, the old file; at abort: the new file */
     if(nseq){
         Oid at[1] = { INT8ARRAYOID }; Datum av[1] = { seqs };
@@ -832,6 +888,11 @@ static int64 kv_do_build(FunctionCallInfo fcinfo, const char *name, Oid relid, c
                              has_metric ? ", metric = EXCLUDED.metric" : "",
                              diff ? ", diffs = kci_vec_index.diffs + 1" : ", full_rows = EXCLUDED.full_rows, diffs = 0");
         if(SPI_execute_with_args(sql, has_metric ? 9 : 8, at, av, NULL, false, 0) < 0) ereport(ERROR, (errmsg("kci_vec: writing kci_vec_index failed")));
+        if(has_dim && !diff && udim > 0){
+            Oid at2[2] = { INT4OID, TEXTOID }; Datum av2[2] = { Int32GetDatum(udim), CStringGetTextDatum(name) };
+            if(SPI_execute_with_args(psprintf("UPDATE %s SET dim = $1 WHERE name = $2", kv_tbl(fcinfo, "kci_vec_index")), 2, at2, av2, NULL, false, 0) != SPI_OK_UPDATE)
+                ereport(ERROR, (errmsg("kci_vec: writing kci_vec_index failed")));
+        }
     }
     SPI_finish();
     kv_mark_dirty(name);                                        /* others replay the pending rows again after the commit */
@@ -865,7 +926,7 @@ Datum kci_vec_pg_materialize(PG_FUNCTION_ARGS){
     path = kv_path(name, img);
     if(stat(path, &st) == 0){ SPI_finish(); PG_RETURN_INT64(0); }
     tmp = psprintf("%s.%d.part", path, MyProcPid);              /* two sessions may materialize at once: separate temporaries, same content */
-    count = kv_build_image(tmp, relid, idcol, veccol, nlist, threads, iters, sample, metric, &secs);
+    count = kv_build_image(tmp, relid, idcol, veccol, nlist, threads, iters, sample, metric, &secs, NULL);
     if(rename(tmp, path) != 0){ unlink(tmp); ereport(ERROR, (errcode_for_file_access(), errmsg("kci_vec: could not rename \"%s\": %m", tmp))); }
     SPI_finish();
     kv_unlink_others(name, img);
@@ -911,11 +972,19 @@ static Datum kv_search(FunctionCallInfo fcinfo, ArrayType *allowed){
     Datum values[2]; bool nulls[2] = {false, false};
 
     const bool exact = nprobe == 0;
-    if(k <= 0 || k > 10000) ereport(ERROR, (errmsg("kci_vec: k must be 1..10000")));
-    if(nprobe < 0) nprobe = 32;
+    if(k < 0 || k > 10000) ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("kci_vec: k must be 0..10000, not %d", k)));
+    if(nprobe < 0) ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("kci_vec: nprobe must be 0 (the exact answer) or more, not %d", nprobe)));
     if(rerank < k) rerank = k;
     q = kv_array_floats(qa, &qlen);
-    if(qlen > dim || qlen < dim - 3) ereport(ERROR, (errmsg("kci_vec: query of %d dims for an index of %d dims", qlen, dim)));
+    if(e->udim > 0 ? qlen != e->udim : (qlen > dim || qlen < dim - 3))
+        ereport(ERROR, (errmsg("kci_vec: query of %d dims for an index of %d dims", qlen, e->udim > 0 ? e->udim : dim)));
+    for(i = 0; i < qlen; i++) if(!isfinite(q[i]))
+        ereport(ERROR, (errmsg("kci_vec: the query has a NaN or an infinity (number %d)", i + 1)));
+    if(kci_vec_metric(e->v) == 0){
+        for(i = 0; i < qlen && q[i] == 0.0f; i++) ;
+        if(i == qlen) ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("kci_vec: the query is all zeros: it has no direction for the cosine index")));
+    }
+    if(k == 0){ InitMaterializedSRF(fcinfo, 0); return (Datum)0; }
     if(qlen != dim){ qbuf = (float*)palloc0(sizeof(float) * dim); memcpy(qbuf, q, sizeof(float) * qlen); q = qbuf; }
     if(allowed){                                     /* sorted, unique copy of the allowed ids */
         Datum *el; bool *nl; int ne, w = 0;
@@ -1032,7 +1101,7 @@ static SPIPlanPtr kv_trg_plan(FunctionCallInfo fcinfo, Oid relid, Oid tid, Oid t
     int i; KvTrgPlan *t; char *sql; SPIPlanPtr pl;
     Oid at[4] = { TEXTOID, CHAROID, tid, tvec };
     for(i = 0; i < kv_ntrg; i++) if(kv_trg_plans[i].relid == relid && kv_trg_plans[i].tid == tid && kv_trg_plans[i].tvec == tvec) return kv_trg_plans[i].plan;
-    sql = psprintf("INSERT INTO %s (name, op, id, v) VALUES ($1, $2, ($3)::int8, ($4)::real[])", kv_tbl(fcinfo, "kci_vec_pending"));
+    sql = psprintf("INSERT INTO %s (name, op, id, v) VALUES ($1, $2, ($3)::int8, ($4)::real[]) RETURNING v, id", kv_tbl(fcinfo, "kci_vec_pending"));
     pl = SPI_prepare(sql, 4, at);
     if(!pl) ereport(ERROR, (errmsg("kci_vec: could not plan the write into kci_vec_pending: %s", SPI_result_code_string(SPI_result))));
     SPI_keepplan(pl);
@@ -1040,6 +1109,29 @@ static SPIPlanPtr kv_trg_plan(FunctionCallInfo fcinfo, Oid relid, Oid tid, Oid t
     else { t = &kv_trg_plans[0]; SPI_freeplan(t->plan); }      /* more tables than slots: recycle the first one */
     t->relid = relid; t->tid = tid; t->tvec = tvec; t->plan = pl;
     return pl;
+}
+
+typedef struct { char name[NAMEDATALEN]; TimestampTz xs; int dim, metric; } KvTrgDim;
+static KvTrgDim kv_trgd[16]; static int kv_ntrgd = 0;
+static void kv_trg_check(FunctionCallInfo fcinfo, const char *name, const char *relname, SPITupleTable *tt){
+    TimestampTz xs = GetCurrentTransactionStartTimestamp();
+    KvTrgDim *c = NULL; int i, len; bool isnull; Datum d; const float *x; double nn = 0; int64 id;
+    for(i = 0; i < kv_ntrgd; i++) if(strcmp(kv_trgd[i].name, name) == 0){ c = &kv_trgd[i]; break; }
+    if(!c){ c = &kv_trgd[kv_ntrgd < 16 ? kv_ntrgd++ : 0]; strlcpy(c->name, name, NAMEDATALEN); c->xs = 0; }
+    if(c->xs != xs){ c->dim = kv_catalog_dim(fcinfo, name, &c->metric); c->xs = xs; }
+    if(c->dim <= 0 || !tt || tt->numvals < 1) return;
+    d = SPI_getbinval(tt->vals[0], tt->tupdesc, 1, &isnull);
+    if(isnull) return;
+    id = DatumGetInt64(SPI_getbinval(tt->vals[0], tt->tupdesc, 2, &isnull));
+    x = kv_array_floats(DatumGetArrayTypeP(d), &len);
+    if(len != c->dim)
+        ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("kci_vec: the vector of id " INT64_FORMAT " in %s has %d numbers; the index \"%s\" was built from vectors of %d", id, relname, len, name, c->dim),
+                        errhint("Rebuild the index (kci_vec_build) if the table's vectors are to have another length.")));
+    for(i = 0; i < len; i++){
+        if(!isfinite(x[i])) ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("kci_vec: the vector of id " INT64_FORMAT " in %s has a NaN or an infinity (number %d)", id, relname, i + 1)));
+        nn += (double)x[i] * x[i]; }
+    if(c->metric == 0 && !(nn > 0))
+        ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("kci_vec: the vector of id " INT64_FORMAT " in %s is all zeros: it has no direction for the cosine index \"%s\"", id, relname, name)));
 }
 
 PG_FUNCTION_INFO_V1(kci_vec_pg_track_trg);
@@ -1073,8 +1165,8 @@ Datum kci_vec_pg_track_trg(PG_FUNCTION_ARGS){
         if(TRIGGER_FIRED_BY_UPDATE(td->tg_event) || TRIGGER_FIRED_BY_DELETE(td->tg_event)){   /* the old row goes */
             av[1] = CharGetDatum('D');
             av[2] = heap_getattr(td->tg_trigtuple, aid, tupdesc, &isnull); if(isnull) nulls[2] = 'n';
-            av[3] = (Datum)0; nulls[3] = 'n';
-            if(nulls[2] != 'n' && SPI_execute_plan(pl, av, nulls, false, 0) != SPI_OK_INSERT) ereport(ERROR, (errmsg("kci_vec: writing kci_vec_pending failed")));
+            av[3] = heap_getattr(td->tg_trigtuple, avec, tupdesc, &isnull); if(isnull) nulls[3] = 'n';
+            if(nulls[2] != 'n' && SPI_execute_plan(pl, av, nulls, false, 0) != SPI_OK_INSERT_RETURNING) ereport(ERROR, (errmsg("kci_vec: writing kci_vec_pending failed")));
         }
         if(TRIGGER_FIRED_BY_INSERT(td->tg_event) || TRIGGER_FIRED_BY_UPDATE(td->tg_event)){   /* the new row comes */
             HeapTuple nt = TRIGGER_FIRED_BY_UPDATE(td->tg_event) ? td->tg_newtuple : td->tg_trigtuple;
@@ -1082,7 +1174,10 @@ Datum kci_vec_pg_track_trg(PG_FUNCTION_ARGS){
             av[1] = CharGetDatum('I');
             av[2] = heap_getattr(nt, aid, tupdesc, &isnull); if(isnull) nulls[2] = 'n';
             av[3] = heap_getattr(nt, avec, tupdesc, &isnull); if(isnull) nulls[3] = 'n';
-            if(nulls[2] != 'n' && nulls[3] != 'n' && SPI_execute_plan(pl, av, nulls, false, 0) != SPI_OK_INSERT) ereport(ERROR, (errmsg("kci_vec: writing kci_vec_pending failed")));
+            if(nulls[2] != 'n' && nulls[3] != 'n'){
+                if(SPI_execute_plan(pl, av, nulls, false, 0) != SPI_OK_INSERT_RETURNING) ereport(ERROR, (errmsg("kci_vec: writing kci_vec_pending failed")));
+                kv_trg_check(fcinfo, name, RelationGetRelationName(td->tg_relation), SPI_tuptable);
+            }
         }
     }
     SPI_finish();

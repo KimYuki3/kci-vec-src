@@ -47,7 +47,7 @@ SELECT kci_vec_refresh('docs');              -- 溜まった更新を索引に�
 | 関数 | すること |
 |---|---|
 | `kci_vec_build(name, rel, id_col, vec_col, nlist=0, threads=0, train_iters=0, train_sample=0, metric='cosine')` | 表から索引を作る。`metric` は `'cosine'`・`'l2'` (ユークリッド)・`'ip'` (内積)。入れた行数を返す |
-| `kci_vec_search(name, q, k=10, nprobe=32, rerank=100)` | `(id bigint, score real)` を近い順に返す。`score` は cosine・内積ならそのまま (大きいほど近い)、`'l2'` は距離の 2 乗 (小さいほど近い)。`nprobe`・`rerank` を大きくすると正確になり、遅くなる。`nprobe` を 0 にすると取りこぼしのない答え (全行と比べるので大きな表では遅い。`rerank` は使わない) |
+| `kci_vec_search(name, q, k=10, nprobe=0, rerank=100)` | `(id bigint, score real)` を近い順に返す。`score` は cosine・内積ならそのまま (大きいほど近い)、`'l2'` は距離の 2 乗 (小さいほど近い)。`nprobe` 0 (0.4 からの既定) は取りこぼしのない答え (全行と比べるので大きな表では遅い。`rerank` は使わない)。`nprobe` を 1 以上にするとかたまりを探し、大きな表で速くなるかわりに行を取りこぼすことがある。`nprobe`・`rerank` を大きくすると正確になり、遅くなる。0.3 までの既定は `nprobe` 32。負の `nprobe` は断る。`k` 0 は 0 行。cosine の索引では、すべて 0 の問いを断る (向きがないため) |
 | `kci_vec_search(name, q, k, nprobe, rerank, allowed bigint[])` | 同じで、`allowed` の id の中からだけ |
 | `kci_vec_track(name)` / `kci_vec_untrack(name)` | 表の更新を追い始める / やめる。追っている間、検索は更新をすぐ見る |
 | `kci_vec_refresh(name, threads=0, full=false)` | 溜まった更新を索引に入れる |
@@ -57,7 +57,7 @@ SELECT kci_vec_refresh('docs');              -- 溜まった更新を索引に�
 | `kci_vec_set_probe_gap(name, gap, min_probe=8)` | 検索の設定 (この接続だけ) |
 | `kci_vec_count(name)` / `kci_vec_drop(name)` | 索引の行数 / 索引を消す |
 
-id の列は `bigint` に、ベクトルの列は `real[]` に変換できること。id かベクトルが NULL の行は飛ばします。
+id の列は `bigint` に、ベクトルの列は `real[]` に変換できること。id かベクトルが NULL の行は飛ばします。索引は 1 つの id に 1 つのベクトルを持ちます。同じ id が 2 行以上ある表は `kci_vec_build` が断る (その id を示します) ので、主キーのような重ならない列を使ってください。追っている表に、もうある id を INSERT すると、索引の上ではその id を置き換えます。
 
 ## 知っておくこと
 
@@ -72,7 +72,7 @@ id の列は `bigint` に、ベクトルの列は `real[]` に変換できるこ
   長さのそろったデータ向きです (飛び抜けて長いベクトルが少しあるだけで、同じ設定での正確さが下がります)。
 - **絞り込み**は、許す id の配列で渡します。小さな集合 (全体の 1 % 前後かそれ以下) では `nprobe` を大きくしてください。数千件以下なら、
   SQL の `ORDER BY` で正確に並べるほうが向いています。
-- **拡張の更新**: 新しいファイルを入れ、サーバーを再起動し、`ALTER EXTENSION kci_vec_pg UPDATE`。作ってある索引はそのまま残ります。
+- **拡張の更新**: 新しいファイルを入れ、サーバーを再起動し、`ALTER EXTENSION kci_vec_pg UPDATE`。作ってある索引はそのまま残ります。0.3 から 0.4 では `nprobe` の既定だけが変わります (32 から 0、取りこぼしのない答え)。かたまりで探したいときは `nprobe` を渡してください。0.4 から 0.5 では、索引が表のベクトルの長さを覚えます (更新のときに表から読みます)。違う長さの問いは断り、追っている表では、違う長さ・NaN や無限大・(cosine で) すべて 0 のベクトルの INSERT / UPDATE を、その行を示して断ります。0.5 より前は、そういう問いにも答え、そういう行があると後の検索や次の refresh が失敗していました。
 - 無いもの: `CREATE INDEX` と演算子 (planner が自分で選ぶことはありません)、索引のファイルの複製、その暗号化。
 
 ## pgvector の HNSW との比べ

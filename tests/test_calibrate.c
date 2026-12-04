@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 static int fails = 0;
 #define CHECK(c, ...) do { if(!(c)){ fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while(0)
@@ -36,10 +37,10 @@ static void run(int l2, int hard){
     CHECK(kci_vec_calibrate(v, 0, 200, 0, 0, 0, NULL) == -1, "%s: not built -> -1", name);
     CHECK(kci_vec_build(v, 8, NULL) == 0, "%s: build", name);
     float rec = -1; int ef = kci_vec_calibrate(v, K, 200, 0.98f, 128, 0, &rec);
-    CHECK(ef == 200 || ef == 400 || ef == 800 || ef == 1600, "%s: ef %d is not one of the four widths", name, ef);
+    CHECK(ef == 200 || ef == 400 || ef == 800 || ef == 1600 || ef == 3200, "%s: ef %d is not one of the five widths", name, ef);
     CHECK(kci_vec_default_ef(v) == ef, "%s: default_ef %d != %d", name, kci_vec_default_ef(v), ef);
     CHECK(kci_vec_default_rerank(v) == 0 || kci_vec_default_rerank(v) == ef, "%s: default_rerank %d", name, kci_vec_default_rerank(v));
-    CHECK(rec >= 0.98f || ef == 1600, "%s: recall %.4f below the target at ef %d", name, rec, ef);
+    CHECK(rec >= 0.98f || ef == 3200, "%s: recall %.4f below the target at ef %d", name, rec, ef);
     double r200 = recall_at(v, 200), rpick = recall_at(v, ef);
     printf("%s: calibrated ef %d (sample recall %.4f); other questions: recall %.4f at ef 200, %.4f at the calibrated width\n", name, ef, rec, r200, rpick);
     if(hard){ CHECK(ef > 200, "%s: the hard data kept ef 200", name);
@@ -141,11 +142,23 @@ int main(void){
     X = malloc(sizeof(float)*(size_t)N*DMAX); if(!X) return 2;
     run(0, 0); run(1, 0);
     run(0, 1); run(1, 1);
-    /* no floats: refused; an index that was never calibrated saves and loads with 0 */
     KciVec *v = kci_vec_new(D, 16, 100);
     for(int i=0;i<2000;i++) kci_vec_add(v, (uint64_t)i, X + (size_t)i*D);
     kci_vec_build(v, 4, NULL);
-    CHECK(kci_vec_calibrate(v, K, 200, 0.98f, 64, 0, NULL) == -1, "no floats -> -1");
+    { float r = -1; int e = kci_vec_calibrate(v, K, 0, 0.98f, 64, 0, &r);
+      CHECK((e == 200 || e == 400 || e == 800 || e == 1600 || e == 3200) && r > 0.9f && kci_vec_default_ef(v) == e, "no floats, cosine: calibrated (ef %d, recall %.3f)", e, r); }
+    { KciVec *l = kci_vec_new_l2(D, 16, 100, 0.0f);
+      for(int i=0;i<2000;i++) kci_vec_add(l, (uint64_t)i, X + (size_t)i*D);
+      kci_vec_build(l, 4, NULL);
+      float r = -1; int e = kci_vec_calibrate(l, K, 0, 0.98f, 64, 0, &r);
+      CHECK((e == 200 || e == 400 || e == 800 || e == 1600 || e == 3200) && r > 0.9f, "no floats, L2: calibrated (ef %d, recall %.3f)", e, r);
+      const float *qq = X + (size_t)2500*D; uint64_t ids[K]; float sc[K]; double worst = 0;
+      int n = kci_vec_search_exact(l, qq, K, 1, ids, sc);
+      for(int i=0;i<n;i++){ double t=0; for(int d=0;d<D;d++){ double a=(double)qq[d]-X[(size_t)ids[i]*D+d]; t+=a*a; }
+          double rel = fabs(sc[i]-t)/(t>1e-9 ? t : 1e-9); if(rel>worst) worst=rel; }
+      CHECK(n == K && worst < 0.05, "no floats, L2: the exact scan returns squared distances (worst rel. error %.3f)", worst);
+      kci_vec_free(l); }
+    kci_vec_set_default_ef(v, 0);
     CHECK(kci_vec_save(v, "t_calibrate.kvec", NULL, 0) == 0, "save");
     KciVec *w = kci_vec_load("t_calibrate.kvec", NULL, 0);
     CHECK(w && kci_vec_default_ef(w) == 0, "an uncalibrated index loads with default_ef 0");

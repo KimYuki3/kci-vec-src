@@ -153,6 +153,73 @@ static void run_dim(int D, double lo, double hi){
     free(X); free(Q);
 }
 
+static int lr_filt(uint64_t id, void *ctx){ return id % (uint64_t)*(int*)ctx == 0; }
+static void lr_filtered(KciVec *v, KciVecSearcher *s, const float *X, int N, int D, float Q[][32], int cut, int ef, const char *what){
+    const int NQ=100, K=10;
+    for(int fm=2; fm<=10; fm+=8){ unsigned char *out=calloc((size_t)N,1); for(int i=0;i<N;i++) out[i]=(i%fm)!=0;
+        double fr[2];
+        for(int w2=0;w2<2;w2++){ v->ipcut = w2 ? cut : 0; kv_ipl_make(v);
+            int h=0; for(int q=0;q<NQ;q++){ int fw[10]; double fd[10]; topk(X,N,out,Q[q],D,K,fw,fd);
+                uint64_t g[10]; float sc[10]; int m=kci_vec_search_filtered(s,Q[q],K,ef,ef,lr_filt,&fm,g,sc); h+=hits(g,m,fw,K); }
+            fr[w2]=(double)h/(NQ*K); }
+        printf("long rows, %s, filter 1 in %d: recall@10 %.3f with them, %.3f without\n", what, fm, fr[1], fr[0]);
+        CHECK(fr[1]>=0.97 && fr[1]>=fr[0], "long rows: %s, filtered 1 in %d, %.3f (without %.3f)", what, fm, fr[1], fr[0]);
+        { int h=0; for(int q=0;q<NQ;q++){ int fw[10]; double fd[10]; topk(X,N,out,Q[q],D,K,fw,fd);
+              uint64_t g[10]; float sc[10]; int m=kci_vec_search_filtered(s,Q[q],K,0,0,lr_filt,&fm,g,sc); h+=hits(g,m,fw,K); }
+          printf("long rows, %s, filter 1 in %d, ef 0: recall@10 %.3f\n", what, fm, (double)h/(NQ*K));
+          CHECK(h==NQ*K, "long rows: %s, filter 1 in %d, ef 0 gives the exact answer (%d of %d)", what, fm, h, NQ*K); }
+        free(out); }
+}
+static void long_rows(void){
+    const int D=32, N=40000, NQ=100, K=10; float *X=malloc(sizeof(float)*(size_t)N*D), Q[100][32];
+    for(int i=0;i<N;i++){ double n=0; float *x=X+(size_t)i*D; for(int d=0;d<D;d++){ x[d]=(float)grand(); n+=(double)x[d]*x[d]; }
+        double len=exp(1.0*grand()); for(int d=0;d<D;d++) x[d]=(float)(x[d]/sqrt(n)*len); }
+    for(int q=0;q<NQ;q++) for(int d=0;d<D;d++) Q[q][d]=(float)grand();
+    KciVec *v=kci_vec_new_ip(D,16,100,0); kci_vec_keep_float(v,1);
+    for(int i=0;i<N;i++) kci_vec_add(v,(uint64_t)i,X+(size_t)i*D);
+    CHECK(kci_vec_build(v,4,NULL)==0, "long rows: build");
+    int want[100][10]; double wd[10];
+    for(int q=0;q<NQ;q++) topk(X,N,NULL,Q[q],D,K,want[q],wd);
+    KciVecSearcher *s=kci_vec_searcher_new(v);
+    #define LR_REC(ef) ({ int h_=0; for(int q=0;q<NQ;q++){ uint64_t g[10]; float sc[10]; int m=kci_vec_search_rerank(s,Q[q],K,(ef),(ef),g,sc); h_+=hits(g,m,want[q],K); } (double)h_/(NQ*K); })
+    float r=0; int ef=kci_vec_calibrate(v,K,200,0.98f,256,4,&r);
+    int nl=kci_vec_ip_long_rows(v), cut=v->ipcut;
+    double with=LR_REC(ef);
+    v->ipcut=0; kv_ipl_make(v); double without=LR_REC(ef); v->ipcut=cut; kv_ipl_make(v);
+    printf("long rows: ef %d, %d long rows (of %d), recall@10 %.3f with them, %.3f without (calibration %.3f)\n", ef, nl, N, with, without, r);
+    CHECK(ef>0 && nl>0, "long rows: the calibration chose some (ef %d, %d rows)", ef, nl);
+    CHECK(with>without+0.05, "long rows: they raise the recall (%.3f -> %.3f)", without, with);
+    CHECK(with>=0.90, "long rows: recall %.3f at the calibrated width", with);
+    lr_filtered(v, s, X, N, D, Q, cut, ef, "graph");
+    const char *p="_test_ip_long.kv";
+    CHECK(kci_vec_save(v,p,NULL,0)==0, "long rows: save");
+    KciVec *w=kci_vec_load(p,NULL,0); CHECK(w && kci_vec_ip_long_rows(w)==nl && kci_vec_default_ef(w)==ef, "long rows: kept by the file (%d / %d)", w?kci_vec_ip_long_rows(w):-1, nl);
+    if(w){ KciVecSearcher *t=kci_vec_searcher_new(w); int same=1;
+        for(int q=0;q<NQ;q++){ uint64_t a[10], c[10]; float sa[10], sc[10]; int m1=kci_vec_search_rerank(s,Q[q],K,ef,ef,a,sa), m2=kci_vec_search_rerank(t,Q[q],K,ef,ef,c,sc);
+            if(m1!=m2) same=0; for(int i=0;i<m1 && i<m2;i++) if(a[i]!=c[i]) same=0; }
+        CHECK(same, "long rows: the loaded index answers the same");
+        kci_vec_searcher_free(t); kci_vec_free(w); }
+    remove(p);
+    /* the quantized graph takes them as well (kv_qg_collect) */
+    CHECK(kci_vec_build_qg(v,1,4)==0, "long rows: quantized graph");
+    kci_vec_searcher_free(s); s=kci_vec_searcher_new(v); CHECK(kci_vec_searcher_set_qg(s,1)==0, "long rows: searcher on the quantized graph");
+    { int c2=v->ipcut; double a=LR_REC(ef); v->ipcut=0; kv_ipl_make(v); double z=LR_REC(ef); v->ipcut=c2; kv_ipl_make(v);
+      CHECK(a>=0.97, "long rows: quantized graph, %.3f", a);
+      printf("long rows, quantized graph, no filter: recall@10 %.3f with them, %.3f without\n", a, z); }
+    lr_filtered(v, s, X, N, D, Q, v->ipcut, ef, "quantized graph");
+    /* an inserted row as long as the longest (an index without max_norm takes no longer one): it is the answer for its own
+     * direction, and it is among the long rows */
+    double ml=0, qn=0; for(int i=0;i<N;i++){ double n=sqrt(dot(X+(size_t)i*D,X+(size_t)i*D,D)); if(n>ml) ml=n; }
+    qn=sqrt(dot(Q[0],Q[0],D)); float big[32]; for(int d=0;d<D;d++) big[d]=(float)(Q[0][d]/qn*ml*0.999);
+    int n0=kci_vec_ip_long_rows(v);
+    CHECK(kci_vec_insert(v, 900000, big)>=0, "long rows: insert");
+    CHECK(kci_vec_ip_long_rows(v)==n0+1, "long rows: the inserted long row joins them (%d -> %d)", n0, kci_vec_ip_long_rows(v));
+    kci_vec_searcher_free(s); s=kci_vec_searcher_new(v);
+    { uint64_t g[10]; float sc[10]; int m=kci_vec_search_rerank(s,Q[0],K,ef,ef,g,sc); CHECK(m>0 && g[0]==900000, "long rows: the inserted row is found first"); }
+    #undef LR_REC
+    kci_vec_searcher_free(s); kci_vec_free(v); free(X);
+}
+
 int main(void){
     CHECK(kci_vec_new_ip(0,16,200,0)==NULL && kci_vec_new_ip(8,16,200,-1)==NULL && kci_vec_new_ip(8,16,200,NAN)==NULL
           && kci_vec_new_ip(8,16,200,INFINITY)==NULL, "bad args refused");
@@ -172,6 +239,7 @@ int main(void){
     run_dim(32, 0.05, 20);
     g_centre=1; run_dim(32, 0.5, 2); run_dim(100, 0.5, 2);
     { KciVec *c=kci_vec_new(8,16,200); CHECK(kci_vec_set_ip_centre(c,1)==-1, "set_ip_centre on a cosine index refused"); kci_vec_free(c); }
+    g_centre=0; long_rows();
     printf(g_fail ? "FAILED\n" : "PASSED\n");
     return g_fail;
 }

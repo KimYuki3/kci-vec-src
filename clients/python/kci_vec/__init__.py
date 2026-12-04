@@ -24,8 +24,10 @@ Build the library first:
     sh build_kci_vec.sh                                                                     # POSIX (libkci_vec.so/.dylib)
 Set KCI_VEC_LIB to the .dll/.so/.dylib, or place it next to this file / repo root."""
 import ctypes as C
+import operator
 import os
 import sys
+import threading
 import warnings
 import numpy as np
 
@@ -195,6 +197,8 @@ def _bind(lib):
         s.kci_vec_unreached.restype = C.c_uint32;   s.kci_vec_unreached.argtypes = [C.c_void_p]
     if hasattr(s, "kci_vec_has_floats"):
         s.kci_vec_has_floats.restype = C.c_int;    s.kci_vec_has_floats.argtypes = [C.c_void_p]
+    if hasattr(s, "kci_vec_has_halves"):
+        s.kci_vec_has_halves.restype = C.c_int;    s.kci_vec_has_halves.argtypes = [C.c_void_p]
     if hasattr(s, "kci_vec_exact_by_proof"):
         s.kci_vec_exact_by_proof.restype = C.c_int; s.kci_vec_exact_by_proof.argtypes = [C.c_void_p]
     if hasattr(s, "kci_vec_exact_short"):
@@ -228,13 +232,121 @@ def _f32(a):
     return a, a.ctypes.data_as(c_f32p)
 
 
+def _id1(x, what):
+    """one caller id: a whole number 0 .. 2**64 - 1 (C keeps it as uint64)."""
+    if isinstance(x, (bool, np.bool_, str, bytes)):
+        raise ValueError(f"{what}: an id must be a whole number, not {x!r}")
+    try:
+        i = operator.index(x)
+    except TypeError:
+        try:
+            f = float(x)
+        except (TypeError, ValueError):
+            raise ValueError(f"{what}: an id must be a whole number, not {x!r}") from None
+        if not f.is_integer():
+            raise ValueError(f"{what}: an id must be a whole number, not {x!r}")
+        i = int(f)
+    if not 0 <= i < 1 << 64:
+        raise ValueError(f"{what}: id {i} is outside 0 .. 2**64 - 1")
+    return i
+
+
+def _k1(k, what):
+    """how many answers: a whole number 0 or more."""
+    if isinstance(k, (bool, np.bool_)):
+        raise ValueError(f"{what}: k must be a whole number, not {k!r}")
+    try:
+        i = operator.index(k)
+    except TypeError:
+        try:
+            f = float(k)
+        except (TypeError, ValueError):
+            raise ValueError(f"{what}: k must be a whole number, not {k!r}") from None
+        if not f.is_integer():
+            raise ValueError(f"{what}: k must be a whole number, not {k!r}")
+        i = int(f)
+    if i < 0:
+        raise ValueError(f"{what}: k must be 0 or more, not {i}")
+    return i
+
+
+def _filter_ids(filt, what="filter"):
+    """the allowed ids of a set / list / array filter, checked as add() checks ids: a uint64 array."""
+    if isinstance(filt, (str, bytes)):
+        raise ValueError(f"{what}: give the allowed ids (a set, list or array of whole numbers), not {filt!r}")
+    if isinstance(filt, (set, frozenset, dict)):
+        if all(type(x) is int for x in filt):      # the usual set of ints: at once
+            try:
+                a = np.fromiter(filt, dtype=np.int64, count=len(filt))
+                if not a.size or int(a.min()) >= 0:
+                    return a.astype(np.uint64)
+            except OverflowError:
+                pass
+        return np.array([_id1(x, what) for x in filt], dtype=np.uint64)
+    a = np.asarray(filt)
+    if a.dtype.kind == "b":
+        raise ValueError(f"{what}: a True / False mask is not a list of ids; pass the ids it allows "
+                         "(np.flatnonzero(mask) when the positions are the ids)")
+    a = a.ravel()
+    if a.dtype.kind == "u":
+        return a.astype(np.uint64, copy=False)
+    if a.dtype.kind == "i":
+        if a.size and int(a.min()) < 0:
+            raise ValueError(f"{what}: id {int(a.min())} is outside 0 .. 2**64 - 1")
+        return a.astype(np.uint64)
+    if a.dtype.kind == "f" and a.size and np.isfinite(a).all() and (a == np.floor(a)).all() and a.min() >= 0 and a.max() < 2.0 ** 64:
+        return a.astype(np.uint64)
+    return np.array([_id1(x, what) for x in a.tolist()], dtype=np.uint64)
+
+
+def _ids_u64(ids, n, what):
+    """n caller ids as a uint64 array, checked as _id1 does; also their number against the rows."""
+    a = np.asarray(ids)
+    if a.ndim != 1 or len(a) != n:
+        raise ValueError(f"{what}: {a.size} ids for {n} rows")
+    if n == 0:
+        return np.zeros(0, dtype=np.uint64)
+    k = a.dtype.kind
+    if k == "u":
+        return a.astype(np.uint64)
+    if k == "i":
+        if a.min() < 0:
+            raise ValueError(f"{what}: id {int(a.min())} is negative (ids are 0 .. 2**64 - 1)")
+        return a.astype(np.uint64)
+    if k == "f":
+        if not (np.isfinite(a).all() and (a == np.floor(a)).all() and a.min() >= 0 and a.max() < 2.0 ** 64):
+            raise ValueError(f"{what}: ids must be whole numbers 0 .. 2**64 - 1")
+        return a.astype(np.uint64)
+    return np.array([_id1(x, what) for x in a.tolist()], dtype=np.uint64)
+
+
+def _key_bytes(key):
+    """a passphrase as bytes: str as UTF-8 (as TextIndex does), bytes as they are, None / empty -> None"""
+    if not key:
+        return None
+    return key.encode("utf-8") if isinstance(key, str) else bytes(key)
+
+
+def _file_encrypted(path):
+    """True when an index file says it is encrypted (header flag 1 after the 8-byte magic); False for a plain one;
+    None when it cannot be read (load then says why)."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(12)
+    except OSError:
+        return None
+    if len(h) < 12 or h[:4] != b"KCIV":
+        return None
+    return bool(int.from_bytes(h[8:12], "little") & 1)
+
+
 def _make_filter(filt):
     """filt: None | callable(id) -> bool | a set / list / numpy array of allowed ids. Returns a C callback or None."""
     if filt is None:
         return None
     if callable(filt):
         return _FILTER(lambda i, _ctx: 1 if filt(int(i)) else 0)
-    allowed = filt if isinstance(filt, (set, frozenset)) else set(int(x) for x in np.asarray(filt).ravel())
+    allowed = set(_filter_ids(filt).tolist())
     return _FILTER(lambda i, _ctx: 1 if int(i) in allowed else 0)
 
 
@@ -248,24 +360,22 @@ _BITS_MAX = 1 << 27
 def _id_bits(filt):
     """a set / list / array of allowed ids as (bitmap uint64[], nbits, count), or None when the ids do not fit a
     bitmap (negative, not whole numbers, or >= _BITS_MAX)."""
-    if isinstance(filt, (set, frozenset)):
-        try:
-            a = np.fromiter(filt, dtype=np.int64, count=len(filt))
-        except (TypeError, ValueError, OverflowError):
-            return None
-    else:
-        a = np.asarray(filt).ravel()
-        if a.dtype.kind not in "iu":
-            return None
+    a = filt
     if a.size == 0:
         return np.zeros(1, dtype=np.uint64), 0, 0
-    if int(a.min()) < 0 or int(a.max()) >= _BITS_MAX:
+    if int(a.max()) >= _BITS_MAX:
         return None
     nbits = int(a.max()) + 1
     flags = np.zeros(((nbits + 63) // 64) * 64, dtype=np.uint8)
     flags[a.astype(np.int64, copy=False)] = 1
     bits = np.ascontiguousarray(np.packbits(flags, bitorder="little").view("<u8").astype(np.uint64, copy=False))
     return bits, nbits, int(flags.sum())
+
+
+class _PerThread(threading.local):
+    """what each thread searching one KciVec needs of its own: the searcher (C scratch) and the answer buffers"""
+    def __init__(self):
+        self.s = None; self.gen = -1; self.ob = None; self.os = None
 
 
 class KciVec:
@@ -276,6 +386,8 @@ class KciVec:
     (10_000_000: as in 0.2.22); 0 = never."""
 
     def __init__(self, dim, M=16, efc=200, rerank=200, metric="cosine", max_norm=0.0, centre=False, _handle=None, dedup=False):
+        self.__dict__["_tls"] = _PerThread(); self.__dict__["_sgen"] = 0
+        self.__dict__["_slock"] = threading.Lock(); self.__dict__["_alls"] = []; self.__dict__["_blk"] = threading.Lock()
         self.lib = _lib()
         self._unique = False
         self.dim = dim
@@ -333,30 +445,77 @@ class KciVec:
         self._ob = (C.c_uint64 * 4096)()
         self._os = (C.c_float * 4096)()
 
+    def _build_if_needed(self, what="search()"):
+        """search() on an index that is not built, or that add() / add_many() changed after build(): build it now, with a
+        warning, and answer."""
+        if (not getattr(self, "_v", None) or self._lists or not hasattr(self.lib, "kci_vec_is_built") or self.lib.kci_vec_is_built(self._v) != 0
+                or self.lib.kci_vec_count(self._v) == 0):
+            return
+        with self.__dict__["_blk"]:       # several threads searching an unbuilt index: one builds, the others wait
+            if self.lib.kci_vec_is_built(self._v) != 0:
+                return
+            warnings.warn(f"kci_vec: {what} built the index first (it was not built, or add() changed it after build()); "
+                          "call build() after adding, or insert() into a built index", RuntimeWarning, stacklevel=4)
+            self.build()
+
+    def _qvec(self, query):
+        """The query as float32 for C, after three checks."""
+        if not getattr(self, "_v", None):
+            raise ValueError("kci_vec: the index is closed")
+        a = np.ascontiguousarray(np.reshape(query, -1), dtype=np.float32)
+        if a.size != self.dim:
+            raise ValueError(f"kci_vec: the query has {a.size} numbers, the index {self.dim}")
+        if not np.isfinite(a).all():
+            raise ValueError("kci_vec: the query has a NaN or an infinity")
+        if self.metric == "cosine" and not a.any():
+            raise ValueError("kci_vec: the query is all zeros: it has no direction for the cosine index")
+        return a, a.ctypes.data_as(c_f32p)
+
+    def _live(self, what):
+        """refuse a closed index."""
+        if not getattr(self, "_v", None):
+            raise ValueError(f"kci_vec: the index is closed ({what})")
+
+    def _fit(self, k):
+        """Grow the answer buffers to k."""
+        if k > len(self._ob):
+            self._ob = (C.c_uint64 * k)()
+            self._os = (C.c_float * k)()
+
     # ---- ingest ----
-    def reserve(self, n): self.lib.kci_vec_reserve(self._v, int(n))
+    def reserve(self, n): self._live("reserve"); self.lib.kci_vec_reserve(self._v, int(n))
 
     def add(self, id, vec):
-        a, p = _f32(np.reshape(vec, -1))
-        r = self.lib.kci_vec_add(self._v, int(id), p)
+        a, p = self._row(vec, "add")
+        r = self.lib.kci_vec_add(self._v, _id1(id, "add"), p)
         if r < 0 and not np.isfinite(a).all():
             raise ValueError(f"add: the vector of id {id} has a NaN or an infinity")
         return r
 
     def add_many(self, ids, mat):
+        if not getattr(self, "_v", None):
+            raise ValueError("kci_vec: the index is closed")
         mat = np.ascontiguousarray(mat, dtype=np.float32)
+        if mat.ndim != 2 or mat.shape[1] != self.dim:
+            raise ValueError(f"add_many: the rows must be an array (n, {self.dim}), not {mat.shape}")
         n, d = mat.shape
-        assert d == self.dim, f"dim mismatch {d} != {self.dim}"
+        uid = _ids_u64(ids, n, "add_many")
         ok = np.isfinite(mat).all(axis=1)
         if not ok.all():
             raise ValueError(f"add_many: row {int(np.argmin(ok))} has a NaN or an infinity ({int((~ok).sum())} such rows); nothing was added")
         self.reserve(n + 1)
         base = mat.ctypes.data_as(C.c_void_p).value
-        for i, vid in enumerate(ids):
-            self.lib.kci_vec_add(self._v, int(vid), C.cast(base + i * d * 4, c_f32p))
+        bad = []
+        for i, vid in enumerate(uid.tolist()):
+            if self.lib.kci_vec_add(self._v, vid, C.cast(base + i * d * 4, c_f32p)) < 0:
+                bad.append(i)
+        if bad:
+            raise ValueError(f"add_many: {len(bad)} rows were not added (first: row {bad[0]}, id {int(uid[bad[0]])})"
+                             + ("; l2: longer than max_norm?" if self.metric == "l2" else "") + "; the others were added")
 
     def build(self, threads=0, fast=False):
         """Build the int8 HNSW graph."""
+        self._live("build")
         secs = C.c_double(0.0)
         if fast and not hasattr(self.lib, "kci_vec_build_fast"):
             raise RuntimeError("this libkci_vec has no kci_vec_build_fast (built before 2026-11-20); rebuild it, or use build()")
@@ -368,14 +527,22 @@ class KciVec:
         if rc == 0 and hasattr(self.lib, "kci_vec_unreached") and self.lib.kci_vec_unreached(self._v):
             warnings.warn("kci_vec: %d rows cannot be reached by the graph search after this build (search_exact still "
                           "finds them)" % self.lib.kci_vec_unreached(self._v), RuntimeWarning, stacklevel=2)
-        if (rc == 0 and self.auto_ef and hasattr(self.lib, "kci_vec_calibrate") and self.rerank
-                and hasattr(self.lib, "kci_vec_has_floats") and self.lib.kci_vec_has_floats(self._v) == 1
+        nof = not self.rerank
+        if (rc == 0 and self.auto_ef and hasattr(self.lib, "kci_vec_calibrate") and (self.rerank or nof)
+                and hasattr(self.lib, "kci_vec_has_floats") and (self.lib.kci_vec_has_floats(self._v) == 1 or nof)
                 and (not self._small_exact() or self._cells() > _EXACT_SMALL)):
-            ef, rec = self.calibrate(threads=threads)
+            try:
+                ef, rec = self.calibrate(threads=threads)
+            except RuntimeError:
+                if not (nof and self.metric != "cosine"):
+                    raise
+                ef, rec = None, 1.0
             if rec < 0.98 - 0.01:
                 warnings.warn("kci_vec: at the widest search tried (ef %d) the index finds %.1f %% of the true 10 nearest of "
-                              "its own vectors; search() will miss some. search_exact() is exact; a larger M at creation "
-                              "or ef / rerank_n at search raise it." % (ef, 100.0 * rec), RuntimeWarning, stacklevel=2)
+                              "its own vectors%s; search() will miss some. search_exact() %s; a larger M at creation "
+                              "or ef / rerank_n at search raise it." % (ef, 100.0 * rec,
+                              " (as its 1-byte rows rank them: no floats kept)" if nof and not self.rerank else "",
+                              "scans every row" if nof and not self.rerank else "is exact"), RuntimeWarning, stacklevel=2)
         self.exact_short_share = None
         if (rc == 0 and self.auto_exact_short and hasattr(self.lib, "kci_vec_exact_short_if") and self.dim >= 32
                 and self._small_exact() and self.lib.kci_vec_exact_by_proof(self._v) == 1):
@@ -387,9 +554,10 @@ class KciVec:
     def calibrate(self, k=10, target=0.98, samples=128, threads=0, queries=None):
         """Measure the search width (ef) this index needs and make it the default of search().
         `samples` stored vectors are used as questions against brute force, and the smallest of ef 200 / 400 / 800 /
-        1600 that finds the share `target` of the true k nearest is kept (the widest when none does). build() calls
+        1600 / 3200 that finds the share `target` of the true k nearest is kept (the widest when none does). build() calls
         this for an index above exact_cells unless auto_ef is False; save() / load() keep the result. Returns
-        (ef, the share found at it); the share is also kept in calibrated_recall. Needs the floats (rerank > 0).
+        (ef, the share found at it); the share is also kept in calibrated_recall. Without the floats (rerank=0) the
+        answers are compared with a scan of the stored rows.
         queries: your own questions (8 or more rows of dim floats; at most 4,096 are used) instead of stored vectors,
         for questions of another kind than the stored vectors."""
         if not hasattr(self.lib, "kci_vec_calibrate"):
@@ -403,7 +571,7 @@ class KciVec:
         else:
             ef = self.lib.kci_vec_calibrate(self._v, int(k), int(self.rerank or 0), float(target), int(samples), int(threads), C.byref(r))
         if ef < 0:
-            raise RuntimeError("calibrate needs a built graph with the float vectors kept (rerank > 0)" + (", and 8 or more queries" if queries is not None else ""))
+            raise RuntimeError("calibrate needs a built graph" + (", and 8 or more queries" if queries is not None else ""))
         self.calibrated_recall = float(r.value)
         return ef, float(r.value)
 
@@ -567,7 +735,7 @@ class KciVec:
         if self.lib.kci_vec_build_ivf_p(self._v, C.byref(p)) != 0:
             raise RuntimeError("kci_vec_build_ivf_p failed")
         self._lists = True
-        if nprobe: self.nprobe = int(nprobe)
+        if nprobe: self.nprobe = int(nprobe); self._prefer = "lists"
         self._searcher(reset=True)
 
     # ---- query ----
@@ -576,8 +744,7 @@ class KciVec:
         if mode not in ("float", "int8"):
             raise ValueError("mode must be 'float' or 'int8'")
         self.rerank_mode = mode
-        if self._s:
-            self.lib.kci_vec_searcher_set_rerank_int8(self._s, 1 if mode == "int8" else 0)
+        self._free_searchers()
 
     def set_probe_gap(self, gap, min_probe=8):
         """Lists: of the best nprobe, scan only those whose centroid score is within `gap` (cosine) of the nearest one's,
@@ -585,8 +752,7 @@ class KciVec:
         if not hasattr(self.lib, "kci_vec_searcher_set_probe_gap"):
             raise RuntimeError("this libkci_vec has no kci_vec_searcher_set_probe_gap (rebuild the library)")
         self.probe_gap = (float(gap), int(min_probe))
-        if self._s:
-            self.lib.kci_vec_searcher_set_probe_gap(self._s, self.probe_gap[0], self.probe_gap[1])
+        self._free_searchers()
 
     def set_eps(self, eps):
         """Graph: exploration radius (NGT-qg's stop rule). eps > 0 keeps the result set at `ef` entries (use a small ef,
@@ -598,8 +764,7 @@ class KciVec:
         if eps != eps:
             raise ValueError("eps must be a number (NaN given)")
         self.eps = eps if eps > 0 else 0.0
-        if self._s:
-            self.lib.kci_vec_searcher_set_eps(self._s, self.eps)
+        self._free_searchers()
 
     def set_qg_exact(self, on=True):
         """Worth trying at high dimensions with dims_per_code 2. Off by default. on=2: with build_qg(code_dims=...) score
@@ -608,8 +773,7 @@ class KciVec:
         if not hasattr(self.lib, "kci_vec_searcher_set_qg_exact"):
             raise RuntimeError("this libkci_vec has no kci_vec_searcher_set_qg_exact (rebuild the library)")
         self.qg_exact = 2 if (on == 2 and on is not True) else (1 if on else 0)
-        if self._s:
-            self.lib.kci_vec_searcher_set_qg_exact(self._s, self.qg_exact)
+        self._free_searchers()
 
     @property
     def unique(self):
@@ -619,11 +783,63 @@ class KciVec:
     @unique.setter
     def unique(self, on):
         self._unique = bool(on)
-        if getattr(self, "_s", None): self._searcher(reset=True)
+        self._free_searchers()
+
+    def _t(self):
+        t = self.__dict__.get("_tls")
+        if t is None:
+            t = self.__dict__["_tls"] = _PerThread()
+        return t
+
+    @property
+    def _s(self):
+        t = self._t()
+        return t.s if t.gen == self.__dict__.get("_sgen", 0) else None
+
+    @_s.setter
+    def _s(self, s):
+        t = self._t(); t.s = s; t.gen = self.__dict__.get("_sgen", 0)
+        if s:
+            with self.__dict__["_slock"]:
+                self.__dict__["_alls"].append(s)
+
+    @property
+    def _ob(self):
+        t = self._t()
+        if t.ob is None:
+            t.ob = (C.c_uint64 * 4096)(); t.os = (C.c_float * 4096)()
+        return t.ob
+
+    @_ob.setter
+    def _ob(self, a):
+        self._t().ob = a
+
+    @property
+    def _os(self):
+        t = self._t()
+        if t.os is None:
+            t.ob = (C.c_uint64 * 4096)(); t.os = (C.c_float * 4096)()
+        return t.os
+
+    @_os.setter
+    def _os(self, a):
+        self._t().os = a
+
+    def _free_searchers(self):
+        """Free the searcher of every thread (after a change, or a setting that a searcher holds); each thread makes a
+        new one at its next search."""
+        lock = self.__dict__.get("_slock")
+        if lock is None:
+            return
+        with lock:
+            alls, self.__dict__["_alls"] = self.__dict__["_alls"], []
+            self.__dict__["_sgen"] = self.__dict__.get("_sgen", 0) + 1
+        for s in alls:
+            self.lib.kci_vec_searcher_free(s)
 
     def _searcher(self, reset=False):
-        if (reset or self._dirty) and self._s:
-            self.lib.kci_vec_searcher_free(self._s); self._s = None
+        if reset or self._dirty:
+            self._free_searchers()
         self._dirty = False
         if not self._s:
             self._s = self.lib.kci_vec_searcher_new(self._v)
@@ -647,6 +863,8 @@ class KciVec:
         """A callable, or ids that do not fit a bitmap: a Python callback, count None."""
         if filt is None:
             return None, None, None, None
+        if not callable(filt):
+            filt = _filter_ids(filt)
         if not callable(filt) and hasattr(self.lib, "kci_vec_filter_id_bits"):
             b = _id_bits(filt)
             if b is not None:
@@ -656,6 +874,7 @@ class KciVec:
         return _make_filter(filt), None, None, None
 
     def _query(self, q, k, ef, nprobe, rn, cb, method, ctx=None):
+        self._fit(k)
         s = self._searcher()
         use_lists = self._use_lists(method)
         if use_lists:
@@ -674,21 +893,23 @@ class KciVec:
         with every allowed vector, whatever the size of the index, and the answer is exact. With any filter, a search
         that finds fewer than k answers is answered again by brute force, so no allowed id is left out when fewer than
         k exist (a callable is then called once per vector). Both need the floats (rerank > 0).
-        Exact answers: when the index is built and keeps its floats (rerank > 0), a search with method 'auto' misses
+        Exact answers: when the index keeps its floats (rerank > 0) or halves, a search with method 'auto' misses
         no row (with a filter: no row whose id passes; a callable filter is called only for the rows that cannot be
         ruled out); ef / nprobe / rerank_n are not used then. The time grows with the number of rows (above 10 M
         numbers this needs the graph to cover every vector, as it does after build()).
         On an index of more than 40 M numbers (count x dim) all cores are used (exact_threads),
-        and the index's own search answers instead when ef / nprobe / rerank_n is given, or a quantized graph or lists
-        are built.
+        and the index's own search answers instead when ef / nprobe / rerank_n is given, or after choose_method();
+        building lists or a quantized graph alone does not change the answer.
         The index's own search at any size: method='graph' / 'lists', or exact_cells = 0. exact_cells = a number
         limits the exact answer to indexes of at most that many numbers.
         When the index's own search answers and neither ef nor rerank_n is given, the width and the shortlist that
-        build() measured for this data are used (see calibrate)."""
-        k = int(k)
+        build() measured for this data are used (see calibrate).
+        On a cosine index a query of all zeros is refused: it has no direction."""
+        k = _k1(k, "search")
+        self._build_if_needed()
         if method == "auto" and self._small_exact() and (filter is None or hasattr(self.lib, "kci_vec_search_exact_filtered")):
             big = self._cells() > _EXACT_SMALL
-            own = big and (ef is not None or nprobe is not None or rerank_n is not None or self.qg or self._lists)
+            own = big and (ef is not None or nprobe is not None or rerank_n is not None or getattr(self, "_prefer", None) is not None)
             if not own:
                 return self.search_exact(query, k=k, threads=self.exact_threads or (0 if big else 1), filter=filter)
         cb, ctx, m, _keep = self._filter(filter)
@@ -696,7 +917,8 @@ class KciVec:
             return []
         if (method == "auto" and m is not None and m * self.dim <= min(self._cells_limit(), self.exact_cells_floats) and self._exact_ok()
                 and hasattr(self.lib, "kci_vec_search_exact_filtered")):
-            _, q = _f32(np.reshape(query, -1))
+            _, q = self._qvec(query)
+            self._fit(k)
             n = self.lib.kci_vec_search_exact_filtered(self._v, q, k, 1, cb, ctx, self._ob, self._os)
             return [(int(self._ob[i]), float(self._os[i])) for i in range(max(n, 0))]
         jd = (ef is None and cb is None and self.rerank and not self._use_lists(method)
@@ -712,7 +934,7 @@ class KciVec:
                 rn = max(k, g_rn)
         if self._use_lists(method):
             rn = max(int(rn or 0), 2 * k)
-        _, q = _f32(np.reshape(query, -1))
+        _, q = self._qvec(query)
         n = self._query(q, k, 0 if jd else ef, nprobe, int(rn or 0), cb, method, ctx)
         return [(int(self._ob[i]), float(self._os[i])) for i in range(max(n, 0))]
 
@@ -720,9 +942,17 @@ class KciVec:
         """True when search() should answer exactly: built, full floats in the index, and count x dim within
         exact_cells."""
         if not self._exact_ok():
-            return False
+            return (not self.rerank and self.exact_cells != 0 and self._halves_lib()
+                    and self.lib.kci_vec_has_floats(self._v) != 1 and not self._halves()
+                    and self.lib.kci_vec_is_built(self._v) != 0
+                    and self._cells() <= min(self._cells_limit(), self.exact_cells_floats))
         cells = self._cells(); lim = self._cells_limit()
         if cells <= min(lim, self.exact_cells_floats):
+            return True
+        if (cells <= lim and self._lists and self.lib.kci_vec_is_built(self._v) == 0 and getattr(self, "_prefer", None) is None
+                and self.lib.kci_vec_has_floats(self._v) == 1):
+            return True
+        if cells <= lim and self._halves() and self.lib.kci_vec_has_floats(self._v) != 1:
             return True
         return (cells <= lim and hasattr(self.lib, "kci_vec_exact_by_proof")
                 and self.lib.kci_vec_exact_by_proof(self._v) == 1)
@@ -737,16 +967,26 @@ class KciVec:
         """True when brute force gives this index's scores: exact_cells not 0, built, full floats kept."""
         if (self.exact_cells is not None and not self.exact_cells) or not hasattr(self.lib, "kci_vec_has_floats"):
             return False
-        return self.lib.kci_vec_has_floats(self._v) == 1 and (self.lib.kci_vec_is_built(self._v) != 0 or self._lists)
+        rows = self.lib.kci_vec_has_floats(self._v) == 1 or self._halves()
+        return rows and (self.lib.kci_vec_is_built(self._v) != 0 or self._lists)
+
+    def _halves(self):
+        return self._halves_lib() and self.lib.kci_vec_has_halves(self._v) == 1
+
+    def _halves_lib(self):
+        return hasattr(self.lib, "kci_vec_has_halves")
 
     def search_many(self, queries, k=10, **kw):
         """Many queries at once. Returns (ids, scores): int64 / float32 arrays [nq, k], -1 / -inf (l2: +inf) where fewer than k."""
+        k = _k1(k, "search_many")
         Q = np.ascontiguousarray(queries, dtype=np.float32)
         if Q.ndim == 1: Q = Q[None, :]
         fill = np.inf if self.metric == "l2" else -np.inf
         ids = np.full((len(Q), k), -1, dtype=np.int64); scores = np.full((len(Q), k), fill, dtype=np.float32)
         for i, q in enumerate(Q):
             for j, (vid, sc) in enumerate(self.search(q, k=k, **kw)):
+                if vid >= 1 << 63:
+                    raise ValueError(f"search_many: id {vid} does not fit its int64 answer (2**63 or more); use search()")
                 ids[i, j] = vid; scores[i, j] = sc
         return ids, scores
 
@@ -763,15 +1003,15 @@ class KciVec:
         The index must be built (build()) unless the answer is exact. Do not add, insert or delete from another
         thread during the call. For the rows of a matrix in one step, as indices and distances, see
         kci_vec.neighbors.knn_graph."""
-        if not getattr(self, "_v", None):
-            raise ValueError("kci_vec: the index is closed")
+        self._live("knn_graph")
         if not hasattr(self.lib, "kci_vec_knn_graph"):
             raise RuntimeError("this libkci_vec has no kci_vec_knn_graph; rebuild it from the current kci_vec.c")
-        if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or k < 1:
-            raise ValueError(f"knn_graph: k must be a whole number, 1 or more, not {k!r}")
+        k = _k1(k, "knn_graph")
+        if k < 1:
+            raise ValueError("knn_graph: k must be 1 or more")
         if ef is not None and (not isinstance(ef, (int, np.integer)) or isinstance(ef, bool) or ef < 1 or ef > 32767):
             raise ValueError("knn_graph: ef must be a whole number from 1 to 32767")
-        k = int(k)
+        self._build_if_needed()
         n = int(self.lib.kci_vec_count(self._v))
         floats = hasattr(self.lib, "kci_vec_has_floats") and self.lib.kci_vec_has_floats(self._v) == 1
         if exact is None:
@@ -786,7 +1026,7 @@ class KciVec:
             raise RuntimeError("knn_graph: this index cannot answer (no graph: call build(), or give exact=True; "
                                "a search_only() index; or out of memory)")
         own = own[:r].view(np.int64); nb = nb[:r].view(np.int64); sc = sc[:r]
-        if (own < 0).any() or (nb < -1).any():      # an id of 2**63 or more does not fit int64
+        if (own < 0).any() or (nb < -1).any():      # as search_many: an id of 2**63 or more does not fit int64
             raise ValueError("knn_graph: an id of 2**63 or more does not fit the int64 answer")
         return own, nb, sc
 
@@ -819,7 +1059,7 @@ class KciVec:
         nclusters is small; 0: compare with every cluster).
         hot > 0: also the first `hot` of the rows most often an answer over the whole sample (learn() keeps up to a
         quarter of the index); for the last answers the nearest lists miss, when the answers are concentrated."""
-        _, q = _f32(np.reshape(query, -1))
+        _, q = self._qvec(query)
         for f, x in (("kci_vec_searcher_set_learned_seeds", seeds), ("kci_vec_searcher_set_learned_pages", pages),
                      ("kci_vec_searcher_set_learned_hot", hot)):
             if hasattr(self.lib, f):
@@ -827,7 +1067,8 @@ class KciVec:
                     raise ValueError(f + ": negative value")
             elif x:
                 raise RuntimeError(f + ": this libkci_vec does not have it")
-        n = self.lib.kci_vec_search_learned(self._searcher(), q, int(k), int(nclusters), int(per_list), int(ef), self._ob, self._os)
+        k = _k1(k, "search_learned"); self._fit(k)
+        n = self.lib.kci_vec_search_learned(self._searcher(), q, k, int(nclusters), int(per_list), int(ef), self._ob, self._os)
         if n == -2:
             raise RuntimeError("nothing learned (call learn(); build() and compact() drop it; ef < 0 needs learn(pack=True))")
         if n < 0:
@@ -867,11 +1108,11 @@ class KciVec:
         """Top-k among the answers of the sample queries numbered in `voters` (see vote_set): the union is scanned on
         int8 copies and the `rerank` best (at most 4096) are scored exactly. With short_query (after vote_short) the
         union is ranked by the short codes first and only the `keep` best go on. No fallback for a query unlike the sample."""
-        _, q = _f32(np.reshape(query, -1))
+        _, q = self._qvec(query)
         V = np.ascontiguousarray(voters, dtype=np.uint32).reshape(-1)
         if len(V) == 0:
             return []
-        k = min(int(k), len(self._ob))
+        k = _k1(k, "search_voted"); self._fit(k)
         if short_query is None:
             self.lib.kci_vec_search_voted.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_void_p, C.c_void_p]
             n = self.lib.kci_vec_search_voted(self._searcher(), q, V.ctypes.data, len(V), k, int(rerank), self._ob, self._os)
@@ -916,17 +1157,29 @@ class KciVec:
         filter: as in search(); only the ids that pass are compared, so the answer is the exact top-k under the filter
         (fewer than k when fewer ids pass). A callable filter is called from this thread only (threads is taken as 1
         then)."""
-        _, q = _f32(np.reshape(query, -1))
+        _, q = self._qvec(query)
+        if (not getattr(self, "_warned_i8", False) and hasattr(self.lib, "kci_vec_has_floats")
+                and self.lib.kci_vec_count(self._v) > 0
+                and self.lib.kci_vec_has_floats(self._v) != 1 and not self._halves()):
+            self._warned_i8 = True
+            warnings.warn("kci_vec: this index keeps no floats (rerank=0): search() and search_exact() can miss rows "
+                          "the floats would rank in; give rerank > 0 at creation for the exact answer",
+                          RuntimeWarning, stacklevel=2)
+        k = _k1(k, "search_exact")
         cb, ctx, m, _keep = self._filter(filter)
         if m == 0:
             return []
+        self._fit(k)
         if cb is not None:
             if not hasattr(self.lib, "kci_vec_search_exact_filtered"):
                 raise RuntimeError("this libkci_vec has no kci_vec_search_exact_filtered (built before 2026-11-26); rebuild it")
             n = self.lib.kci_vec_search_exact_filtered(self._v, q, int(k), 1, cb, ctx, self._ob, self._os)
-            return [(int(self._ob[i]), float(self._os[i])) for i in range(max(n, 0))]
-        n = self.lib.kci_vec_search_exact(self._v, q, int(k), int(threads), self._ob, self._os)
-        return [(int(self._ob[i]), float(self._os[i])) for i in range(max(n, 0))]
+        else:
+            n = self.lib.kci_vec_search_exact(self._v, q, int(k), int(threads), self._ob, self._os)
+        if n < 0:
+            raise RuntimeError("kci_vec: this index cannot give the exact answer (no floats or halves, an L2 index that "
+                               "is not finished, or a query of NaN)")
+        return [(int(self._ob[i]), float(self._os[i])) for i in range(n)]
 
     def score_exact(self, query, vectors):
         """The scores search_exact() would give these vectors if they were in the index (one row per vector, as given to
@@ -937,7 +1190,7 @@ class KciVec:
             raise RuntimeError("this libkci_vec has no kci_vec_score_exact (built before 2026-11-30); rebuild it")
         self.lib.kci_vec_score_exact.restype = C.c_int
         self.lib.kci_vec_score_exact.argtypes = [C.c_void_p, c_f32p, c_f32p, C.c_int, c_f32p]
-        _, q = _f32(np.reshape(query, -1))
+        _, q = self._qvec(query)
         X, xp = _f32(np.reshape(vectors, (-1, self.dim)))
         out = np.empty(X.shape[0], dtype=np.float32)
         if X.shape[0] == 0:
@@ -948,9 +1201,21 @@ class KciVec:
         return out
 
     # ---- incremental update (single-writer) ----
+    def _row(self, vec, what):
+        """A row for add() / insert(): as float32, of the index's length."""
+        if not getattr(self, "_v", None):
+            raise ValueError("kci_vec: the index is closed")
+        a = np.ascontiguousarray(np.reshape(vec, -1), dtype=np.float32)
+        if a.size != self.dim:
+            raise ValueError(f"{what}: the vector has {a.size} numbers, the index {self.dim}")
+        return a, a.ctypes.data_as(c_f32p)
+
     def insert(self, id, vec):
-        _, p = _f32(np.reshape(vec, -1))
-        r = self.lib.kci_vec_insert(self._v, int(id), p)
+        _, p = self._row(vec, "insert")
+        if hasattr(self.lib, "kci_vec_is_built") and self.lib.kci_vec_is_built(self._v) == 0 and not self._lists:
+            raise RuntimeError("insert: the index is not built yet; use add() / add_many() and then build() (insert() adds "
+                               "to a built index without building again)")
+        r = self.lib.kci_vec_insert(self._v, _id1(id, "insert"), p)
         if r < 0 and not np.isfinite(_).all():
             raise ValueError(f"insert: the vector of id {id} has a NaN or an infinity")
         if r == -2:
@@ -962,15 +1227,27 @@ class KciVec:
         self.qg = False
         return r
 
-    def delete(self, id): return self.lib.kci_vec_delete(self._v, int(id)) == 0
+    def delete(self, id):
+        if not getattr(self, "_v", None):
+            raise ValueError("kci_vec: the index is closed")
+        i = _id1(id, "delete")
+        self._build_if_needed("delete()")
+        return self.lib.kci_vec_delete(self._v, i) == 0
     def compact(self):
+        self._live("compact")
         n = self.lib.kci_vec_compact(self._v); self.qg = False; self._searcher(reset=True); return n
     def float_mmap(self, path): return self.lib.kci_vec_float_mmap(self._v, path.encode()) == 0
 
     # ---- persistence (encrypted at rest if key given: AES-256-CTR + AES-256-CMAC) ----
     def save(self, path, key=None):
+        """Write the index to `path`; key (a passphrase, bytes or str) encrypts it. Returns True, or raises."""
+        if not getattr(self, "_v", None):
+            raise ValueError("kci_vec: the index is closed")
+        key = _key_bytes(key)
         kp = (C.c_char_p(key), len(key)) if key else (None, 0)
-        return self.lib.kci_vec_save(self._v, path.encode(), kp[0], kp[1]) == 0
+        if self.lib.kci_vec_save(self._v, os.fsencode(path), kp[0], kp[1]) != 0:
+            raise RuntimeError(f"save failed: cannot write {os.fspath(path)!r}")
+        return True
 
     @classmethod
     def load(cls, path, key=None, rerank=100, exact_short=0.8):
@@ -979,8 +1256,11 @@ class KciVec:
         exact_short() returns is this much or more), as build() does; this can add seconds to the load, and save()
         afterwards writes it into the file. 0: leave the index as the file has it."""
         lib = _lib()
+        key = _key_bytes(key)
+        if key and _file_encrypted(path) is False:
+            raise RuntimeError("load failed: a key was given but the file is not encrypted (it may have been replaced)")
         kp = (C.c_char_p(key), len(key)) if key else (None, 0)
-        h = lib.kci_vec_load(path.encode(), kp[0], kp[1])
+        h = lib.kci_vec_load(os.fsencode(path), kp[0], kp[1])
         if not h:
             raise RuntimeError("load failed (wrong key, damaged file, or file missing)")
         v = cls(lib.kci_vec_dim(h), _handle=h, rerank=rerank)
@@ -1078,7 +1358,7 @@ class KciVec:
     def has_lists(self): return self._lists
 
     def close(self):
-        if getattr(self, "_s", None): self.lib.kci_vec_searcher_free(self._s); self._s = None
+        if self.__dict__.get("_slock") is not None and getattr(self, "_v", None): self._free_searchers()
         if getattr(self, "_v", None): self.lib.kci_vec_free(self._v); self._v = None
     def __del__(self):
         try: self.close()

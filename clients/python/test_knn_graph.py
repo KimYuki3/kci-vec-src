@@ -1,4 +1,4 @@
-"""The nearest neighbours of every row: KciVec.knn_graph, kci_vec.neighbors.knn_graph, KciVecTransformer.
+"""The nearest neighbours of every row: KciVec.knn_graph, kci_vec.neighbors.knn_graph, KciVecTransformer .
     KCI_VEC_LIB=/path/libkci_vec.so python clients/python/test_knn_graph.py
 Checked against numpy brute force for cosine, l2 and ip; the scikit-learn part runs when scikit-learn is there
 (compared with sklearn.neighbors.KNeighborsTransformer), and says so when it is not."""
@@ -186,6 +186,25 @@ else:
     check(emb.shape == (800, 2) and same < 1e-2 * np.abs(ref).max(), f"Isomap on KciVecTransformer: the embedding of plain Isomap (largest difference {same:.2e})")
     raises(ValueError, lambda: KciVecTransformer(n_neighbors=800).fit(X), "KciVecTransformer: n_neighbors = the number of rows is refused")
     raises(ValueError, lambda: KciVecTransformer(metric="manhattan").fit(X), "KciVecTransformer: an unknown metric is refused")
+
+rngL = np.random.default_rng(11)
+for scale in (1.0, 1000.0, 1e-3):
+    XL = (rngL.standard_normal((400, 32)) * scale).astype(np.float32)
+    XL[1] = XL[0]; XL[7] = XL[0]; XL[300] = XL[299]
+    D2 = ((XL.astype(np.float64)[:, None, :] - XL.astype(np.float64)[None, :, :]) ** 2).sum(-1); np.fill_diagonal(D2, np.inf)
+    for metric in ("euclidean", "sqeuclidean", "cosine"):
+        ind, dist = knn_graph(XL, k=5, metric=metric)
+        if metric == "cosine":
+            U = XL.astype(np.float64) / np.linalg.norm(XL.astype(np.float64), axis=1, keepdims=True); R = 1.0 - U @ U.T; np.fill_diagonal(R, np.inf)
+        else:
+            R = D2 if metric == "sqeuclidean" else np.sqrt(D2)
+        want = np.sort(R, axis=1)[:, :5]
+        tol = 1e-5 * max(float(want.max()), 1e-30) if metric != "cosine" else 2e-6
+        check(dist[0, 0] <= (0.0 if metric != "cosine" else 1e-7) and dist[0, 1] <= (0.0 if metric != "cosine" else 1e-7) and set(ind[0, :2].tolist()) == {1, 7}
+              and dist[299, 0] <= (0.0 if metric != "cosine" else 1e-7) and ind[299, 0] == 300,
+              f"rows x {scale:g}, {metric}: identical rows are at distance 0 ({dist[0, 0]:.3g}, {dist[0, 1]:.3g})")
+        check(np.abs(dist - want).max() <= tol and (np.diff(dist, axis=1) >= 0).all(),
+              f"rows x {scale:g}, {metric}: the distances are the rows' own, nearest first (largest difference {np.abs(dist - want).max():.3g})")
 
 print("test_knn_graph.py: %d FAILED" % fails if fails else "test_knn_graph.py: all OK")
 sys.exit(1 if fails else 0)

@@ -69,7 +69,8 @@ int kci_vec_reserve(KciVec *v, uint32_t n);
 
 /* Append one vector. `id` is the caller's opaque key returned by searches. _add takes float32 (length dim) and
  * L2-normalizes + quantizes to int8. _add_i8 takes a pre-quantized unit-norm int8 vector (length dim). Returns the
- * new vector count, or -1 on error. Adding invalidates any previously built graph (call kci_vec_build again). */
+ * new vector count, or -1 on error. Adding invalidates any previously built graph (call kci_vec_build again). With
+ * kci_vec_set_dedup, an id that shared another id's row and is added again gets its new vector. Ids are keys: the last row added for an id counts. */
 int64_t kci_vec_add(KciVec *v, uint64_t id, const float *vec);
 int64_t kci_vec_add_i8(KciVec *v, uint64_t id, const int8_t *vec);
 
@@ -153,11 +154,13 @@ int kci_vec_filter_id_bits(uint64_t id, void *ctx);
 /* ── Incremental update (single-writer: do NOT call concurrently with searches;
  * pause serving, batch updates, resume). All require a built graph; insert also
  * requires kci_vec_keep_float. Bulk loads should still use add() + build(). */
-/* Insert one vector into the live graph. Returns the new count, -1 on error,
- * -2 if floats were not retained (kci_vec_keep_float). */
+/* Insert one vector into the live graph. Returns the new count, -1 on error, -2 if floats were not retained
+ * (kci_vec_keep_float). Ids are keys: insert of an id that has a live row replaces it (as delete then insert), and
+ * at a build the last row added with an id is kept, the earlier ones are tombstoned. */
 int64_t kci_vec_insert(KciVec *v, uint64_t id, const float *vec);
-/* Tombstone the vector with caller id (excluded from results, kept as a routing
- * hop). Returns 0, or -1 if id not found. Update = delete then insert. */
+/* Tombstone the vector with caller id (excluded from results, kept as a routing hop). Returns 0, or -1 if id not
+ * found. Update = delete then insert. -1 also when the index is not built (never, or rows were added with
+ * kci_vec_add after the build): build first, then delete. */
 int kci_vec_delete(KciVec *v, uint64_t id);
 /* Forget id for good: every row of it (also tombstoned earlier versions) is zeroed and removed, its list entries
  * cleared, and the centroid of every list it was in computed again from the remaining live members (their codes
@@ -209,7 +212,10 @@ int kci_vec_build_ivf_ex(KciVec *v, int nlist, int threads, float soar_lambda);
 /* All build options. code_dims > 0: the 4-bit codes describe the residual projected onto its top code_dims
  * principal directions (PCA of a sample of residuals) instead of all dims, so the scan reads code_dims/2 bytes per
  * vector instead of dim/2; the re-rank (float, or int8 with kci_vec_searcher_set_rerank_int8) restores the
- * precision. Even, at least 8, below dim; 0 = all dims. Zero the struct for the defaults. */
+ * precision. Even, at least 8, below dim; 0 = all dims. Zero the struct for the defaults. Known weak spot: a
+ * vector that differs from the rest only outside the projected directions looks like the ordinary vectors to the
+ * codes, and the shortlist can leave it out even when it is the query itself (16 dims, 8 projected, one such
+ * vector among 4,000: missed in 120 of 120 builds, every list probed, rerank_n 200). */
 /* lowrank > 0 low-rank scoring instead of the 4-bit tables (the LoRANN idea). Each list keeps the top-lowrank
  * principal directions of its own residuals (int8) and every vector lowrank int8 coefficients on them; a query is
  * projected onto a probed list's directions once, then each vector costs a lowrank-term int8 dot — lowrank bytes
@@ -463,6 +469,9 @@ int      kci_vec_is_built(const KciVec *v);
 /* 1 when the index holds the full float vectors (kci_vec_keep_float, and neither kci_vec_half_floats nor
  * kci_vec_search_only since): kci_vec_search_exact then ranks by the floats. 0 otherwise (it would rank by the int8 rows). */
 int      kci_vec_has_floats(const KciVec *v);
+/* 1 when the index holds the vectors as 16-bit halves (kci_vec_half_floats); kci_vec_search_exact then compares
+ * every row on them, and no row is missed. */
+int      kci_vec_has_halves(const KciVec *v);
 /* 1 when kci_vec_search_exact takes its faster way on this index (floats kept, the graph built over every row,
  * 4,096 rows or more); 0 when it scans the floats. The answer is the same either way. */
 int      kci_vec_exact_by_proof(const KciVec *v);
@@ -494,7 +503,7 @@ int      kci_vec_get_exact(const KciVec *v);
 int      kci_vec_exact_short_m(const KciVec *v);
 /* Choose the search width (ef) for this index from its own vectors, instead of one default for every kind of data.
  * `samples` stored vectors (0 = 128) are used as questions: their true neighbours by brute force, then the graph
- * search (kci_vec_search_rerank with rerank_n) at ef 200 / 400 / 800 / 1600. The smallest width that finds the share
+ * search (kci_vec_search_rerank with rerank_n) at ef 200 / 400 / 800 / 1600 / 3200. The smallest width that finds the share
  * `target` (0 = 0.98) of the true k (0 = 10) nearest is returned and kept; when none does, the widest is kept.
  * *out_recall (may be NULL) is the share found at the width kept. kci_vec_default_ef gives the width back (0 = never
  * calibrated); kci_vec_save writes it and kci_vec_load restores it.
@@ -507,9 +516,13 @@ int      kci_vec_exact_short_m(const KciVec *v);
  * kci_vec_calibrate_queries. Cost: `samples` brute-force searches on `threads` threads. */
 int      kci_vec_calibrate(KciVec *v, int k, int rerank_n, float target, int samples, int threads, float *out_recall);
 int      kci_vec_default_ef(const KciVec *v);
+/* inner product indexes: a setting made by kci_vec_build for the searches (0 = none); for information. */
+int      kci_vec_ip_long_rows(const KciVec *v);
 int      kci_vec_default_rerank(const KciVec *v);
 /* The same with the caller's own questions (nq rows of dim floats; 8 to 4,096 of them are used) instead of stored
- * vectors. -1 with fewer than 8. */
+ * vectors. -1 with fewer than 8.
+ * kci_vec_search_filtered with a filter and ef <= 0 gives the exact answer when the index keeps its floats or
+ * halves: no allowed row is missed (it costs a scan). */
 int      kci_vec_calibrate_queries(KciVec *v, const float *queries, int nq, int k, int rerank_n, float target, int threads, float *out_recall);
 /* Rows the last kci_vec_build could not make reachable from the entry point (0 = every row can be found; not
  * saved, 0 after a load). */

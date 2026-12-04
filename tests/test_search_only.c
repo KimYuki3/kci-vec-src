@@ -61,7 +61,15 @@ int main(void){
         for(int q=0;q<NQ;q++){ int n=kci_vec_search_rerank(s,qry+(size_t)q*D,K,120,120,ids,sc);
             for(int a=0;a<n;a++) for(int i=0;i<20;i++) if(ids[a]==(uint64_t)(50+13*i)) fails++, printf("FAIL: a deleted id came back\n"); }
         /* everything that would touch the rows */
-        CHECK(kci_vec_search(v,qry,K,50,ids,sc)<0 && kci_vec_search_r(s,qry,K,50,ids,sc)<0 && kci_vec_search_exact(v,qry,K,1,ids,sc)<0, "plain / int8 / exact searches");
+        CHECK(kci_vec_search(v,qry,K,50,ids,sc)<0 && kci_vec_search_r(s,qry,K,50,ids,sc)<0, "plain / int8 searches");
+        for(int q=0;q<NQ;q++){ uint64_t ri[K]; float rsc[K];
+            int ne=kci_vec_search_exact(v,qry+(size_t)q*D,K,1,ids,sc), nr=kci_vec_search_rerank(s,qry+(size_t)q*D,K,120,120,ri,rsc);
+            CHECK(ne==K && nr==K, "exact on search-only: %d rows (q %d)", ne, q);
+            if(ne!=K || nr!=K) continue;
+            const float sg = metric==1 ? -1.0f : 1.0f;               /* L2 returns distances: smaller is better */
+            CHECK(sg*sc[K-1]>=sg*rsc[K-1]-1e-4f, "exact 10th %.6f worse than the re-rank's %.6f (metric %d, q %d)", sc[K-1], rsc[K-1], metric, q);
+            for(int a=0;a<K;a++){ if(a) CHECK(sg*sc[a]<=sg*sc[a-1]+1e-5f, "exact order (metric %d, q %d)", metric, q);
+                for(int i=0;i<20;i++) CHECK(ids[a]!=(uint64_t)(50+13*i), "exact: a deleted id came back"); } }
         CHECK(kci_vec_search_filtered(s,qry,K,50,0,flt_even,NULL,ids,sc)<0, "filtered without an exact pass");
         CHECK(kci_vec_searcher_set_qg(s,0)==0 && kci_vec_search_rerank(s,qry,K,50,50,ids,sc)<0 && kci_vec_search_filtered(s,qry,K,50,50,flt_even,NULL,ids,sc)<0, "searcher set to the plain graph");
         CHECK(kci_vec_searcher_set_qg(s,-1)==0 && kci_vec_search_rerank(s,qry,K,50,50,ids,sc)==K, "back to the quantized graph");

@@ -5,7 +5,7 @@
 MODULE_big = kci_vec_pg
 OBJS = kci_vec_pg.o kci_vec.o
 EXTENSION = kci_vec_pg
-DATA = kci_vec_pg--0.3.sql kci_vec_pg--0.1--0.2.sql kci_vec_pg--0.2--0.3.sql
+DATA = kci_vec_pg--0.5.sql kci_vec_pg--0.1--0.2.sql kci_vec_pg--0.2--0.3.sql kci_vec_pg--0.3--0.4.sql kci_vec_pg--0.4--0.5.sql
 PG_CPPFLAGS = -I$(srcdir)/..
 SHLIB_LINK = -lpthread -lm
 KV_MARCH ?= native

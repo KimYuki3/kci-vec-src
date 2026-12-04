@@ -22,6 +22,8 @@ import re
 import unicodedata
 from collections import defaultdict
 
+from . import _k1, _filter_ids
+
 _WORD = re.compile(r"[0-9A-Za-z_][0-9A-Za-z_\-\.]*|[぀-ヿ㐀-鿿豈-﫿ｦ-ﾟ]+")
 
 
@@ -110,15 +112,20 @@ class BM25Index:
 
 
 def rrf(rankings, k=10, c=60.0, weights=None):
-    """Reciprocal rank fusion of several [(id, score)] lists: fused(id) = sum_i w_i / (c + rank_i(id)).
-    Returns [(id, fused, [rank_i or None ...])], best first."""
+    """Reciprocal rank fusion of several [(id, score)] lists: fused(id) = sum_i w_i / (c + rank_i(id)). Returns [(id,
+    fused, [rank_i or None ...])], best first; equal fused scores by the smaller id. An id that a list holds more
+    than once (a sparse index keeps every row added under an id) counts once there, at its best rank, as in
+    kci_hybrid_rrf and mix."""
+    k = _k1(k, "rrf")
     weights = weights or [1.0] * len(rankings)
     fused, ranks = defaultdict(float), defaultdict(lambda: [None] * len(rankings))
     for i, (lst, w) in enumerate(zip(rankings, weights)):
         for r, (id, _) in enumerate(lst):
+            if ranks[id][i] is not None:
+                continue
             fused[id] += w / (c + r + 1)
             ranks[id][i] = r + 1
-    top = sorted(fused.items(), key=lambda x: -x[1])[:k]
+    top = sorted(fused.items(), key=lambda x: (-x[1], x[0]))[:k]
     return [(id, float(s), ranks[id]) for id, s in top]
 
 
@@ -128,6 +135,7 @@ def mix(rankings, k=10, weights=None):
     same as kci_hybrid_mix in kci_sparse.h . Unlike rrf it uses how far apart the scores are. When one side is
     much weaker than the other give it a small weight (see choose_weight); equal weights can then do worse than
     the strong side alone. Returns [(id, fused, [rank_i or None ...])], best first."""
+    k = _k1(k, "mix")
     weights = weights or [1.0] * len(rankings)
     fused, ranks = defaultdict(float), defaultdict(lambda: [None] * len(rankings))
     for i, (lst, w) in enumerate(zip(rankings, weights)):
@@ -199,9 +207,10 @@ def hybrid_search(vec, bm25, query_vec, query_text, k=10, depth=None, filter=Non
     """Vector search (kci_vec.KciVec) + BM25 fused by RRF. depth: candidates taken from each side (default 4k).
     filter: a set of allowed ids (applied to both sides) or a callable id -> bool (vector side; BM25 filtered after).
     Returns [(id, fused_score, vec_rank, bm25_rank)], best first; a rank is None when that side did not return the id."""
+    k = _k1(k, "hybrid_search")
     depth = depth or 4 * k
     vhits = vec.search(query_vec, k=depth, filter=filter, **search_kw)
-    allowed = filter if isinstance(filter, (set, frozenset)) else None
+    allowed = None if filter is None or callable(filter) else set(_filter_ids(filter, "hybrid_search filter").tolist())
     thits = bm25.search(query_text, k=depth, allowed=allowed)
     if callable(filter):
         thits = [(i, s) for i, s in thits if filter(i)]

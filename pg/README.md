@@ -48,7 +48,7 @@ SELECT kci_vec_refresh('docs');              -- fold the pending changes into th
 | function | what it does |
 |---|---|
 | `kci_vec_build(name, rel, id_col, vec_col, nlist=0, threads=0, train_iters=0, train_sample=0, metric='cosine')` | Builds the index from the table. `metric`: `'cosine'`, `'l2'` (Euclidean) or `'ip'` (inner product). Returns the rows indexed. |
-| `kci_vec_search(name, q, k=10, nprobe=32, rerank=100)` | `(id bigint, score real)`, nearest first. `score`: cosine or inner product as they are (larger is nearer); for `'l2'` the squared distance (smaller is nearer). Larger `nprobe` / `rerank`: more accurate, slower. `nprobe` 0: the exact answer, no row missed (every row is compared; slower on large tables; `rerank` is not used). |
+| `kci_vec_search(name, q, k=10, nprobe=0, rerank=100)` | `(id bigint, score real)`, nearest first. `score`: cosine or inner product as they are (larger is nearer); for `'l2'` the squared distance (smaller is nearer). `nprobe` 0 (the default since 0.4): the exact answer, no row missed (every row is compared; slower on large tables; `rerank` is not used). `nprobe` 1 or more: the lists are searched, faster on large tables, and a row can be missed; larger `nprobe` / `rerank`: more accurate, slower. Up to 0.3 the default was `nprobe` 32. A negative `nprobe` is refused; `k` 0 gives no rows; on a cosine index an all-zero query is refused (it has no direction). |
 | `kci_vec_search(name, q, k, nprobe, rerank, allowed bigint[])` | The same among the ids in `allowed` only. |
 | `kci_vec_track(name)` / `kci_vec_untrack(name)` | Start / stop following the table's changes. While tracked, a search sees them at once. |
 | `kci_vec_refresh(name, threads=0, full=false)` | Folds the pending changes into the index. |
@@ -58,7 +58,7 @@ SELECT kci_vec_refresh('docs');              -- fold the pending changes into th
 | `kci_vec_set_probe_gap(name, gap, min_probe=8)` | A search setting for this connection. |
 | `kci_vec_count(name)` / `kci_vec_drop(name)` | Rows in the index / remove the index. |
 
-The id column must cast to `bigint`, the vector column to `real[]`. Rows with a NULL id or vector are skipped.
+The id column must cast to `bigint`, the vector column to `real[]`. Rows with a NULL id or vector are skipped. The index keeps one vector per id: `kci_vec_build` refuses a table where an id is in more than one row (naming the id), so use a column with no repeats, such as the primary key. In a tracked table, an INSERT of an id that is already there replaces it in the index.
 
 ## What to know
 
@@ -75,7 +75,7 @@ The id column must cast to `bigint`, the vector column to `real[]`. Rows with a 
   vectors far longer than the rest make the search less accurate at the same settings.
 - **Filters** are an array of allowed ids. A small set (around 1 % of the rows or less) needs a larger `nprobe`; for a
   few thousand ids an exact `ORDER BY` in SQL is the better tool.
-- **Updating the extension**: install the new files, restart the server, then `ALTER EXTENSION kci_vec_pg UPDATE`.
+- **Updating the extension**: install the new files, restart the server, then `ALTER EXTENSION kci_vec_pg UPDATE`. From 0.3 to 0.4 only the default `nprobe` changes (32 to 0, the exact answer); pass `nprobe` yourself to keep the lists. From 0.4 to 0.5 the index learns the vector length of its table (read from the table during the update): a query of another length is refused, and a tracked table refuses an INSERT / UPDATE whose vector has another length, a NaN or an infinity, or (cosine) is all zeros, naming the row. Before 0.5 such a query was answered, and such a row made later searches or the next refresh fail.
   Existing indexes stay.
 - Not there: `CREATE INDEX` and operators (so the planner cannot choose it by itself), replication of the index file,
   its encryption.
