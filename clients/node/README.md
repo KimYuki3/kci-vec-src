@@ -9,10 +9,10 @@ npm install kci-vec
 
 | Machine | What the install does |
 |---|---|
-| Windows x64, Linux x64 (glibc 2.28 or later) | uses the ready-made binary in the package: no compiler needed |
-| anything else (macOS, ARM, Alpine and other musl Linux, older Linux) | builds the C sources in the package: needs `gcc` or `cc` on the PATH |
+| Windows x64, Linux x64 (glibc 2.28 or later), macOS on Apple silicon (macOS 11 or later) | uses the ready-made binary in the package: no compiler needed |
+| anything else (Intel Mac, ARM Linux, Alpine and other musl Linux, older Linux) | builds the C sources in the package: needs `gcc` or `cc` on the PATH |
 
-On x86-64 the CPU must have AVX2 and FMA (otherwise loading says so). Node.js 18 or later. Not tried on macOS.
+On x86-64 the CPU must have AVX2 and FMA (otherwise loading says so). Node.js 18 or later. Not tried on an Intel Mac or on ARM Linux.
 
 ```js
 const { KciVec } = require('kci-vec');
