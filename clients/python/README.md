@@ -14,7 +14,7 @@ import numpy as np
 v = KciVec(dim=384, rerank=100)          # keep the floats: exact re-rank, inserts, and the lists need them
 v.add_many(ids, embeddings)              # float32 [n, dim]; ids are your own uint64 keys
 v.build_lists()                          # the fast path (nlist = 2*sqrt(n)); v.build() builds the graph instead
-v.search(query_vec, k=5)                 # [(id, cosine), ...] best first
+v.search(query_vec, k=5)                 # [(id, cosine), ...] best first; exact unless nprobe is given
 v.search(query_vec, k=5, nprobe=64, rerank_n=200)        # more lists / longer shortlist = higher recall
 v.search(query_vec, k=5, filter={12, 57, 901})           # only these ids (metadata, ACL); or filter=lambda id: ...
 ids, scores = v.search_many(queries, k=5)                # [nq, k] arrays

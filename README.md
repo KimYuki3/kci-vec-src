@@ -128,7 +128,7 @@ from kci_vec import KciVec
 
 v = KciVec(dim=384, rerank=200)          # L2: metric="l2"; inner product: metric="ip"
 v.add_many(ids, embeddings)              # float32 [n, dim]
-v.build_lists()                          # the partitions (v.build() for the graph)
+v.build_lists()                          # the partitions (v.build() for the graph); search() stays exact unless nprobe is given
 for doc_id, score in v.search(query_vec, k=5):
     ...
 hits = v.search(query_vec, k=5, filter=allowed_ids)   # filtered

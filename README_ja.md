@@ -128,7 +128,7 @@ from kci_vec import KciVec
 
 v = KciVec(dim=384, rerank=200)          # L2 は metric="l2"、内積は metric="ip"
 v.add_many(ids, embeddings)              # float32 [n, dim]
-v.build_lists()                          # かたまりの方式 (v.build() ならグラフ方式)
+v.build_lists()                          # かたまりの方式 (v.build() ならグラフ方式)。nprobe を渡さなければ search() は正確な答え
 for doc_id, score in v.search(query_vec, k=5):
     ...
 hits = v.search(query_vec, k=5, filter=allowed_ids)   # 絞り込み
