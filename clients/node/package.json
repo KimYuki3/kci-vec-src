@@ -1,11 +1,24 @@
 {
   "name": "kci-vec",
   "version": "0.2.30",
-  "private": true,
   "description": "Embedded vector search for Node.js: exact answers by default, encrypted files",
   "main": "index.js",
   "types": "index.d.ts",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KimYuki3/kci-vec-src.git",
+    "directory": "clients/node"
+  },
+  "homepage": "https://github.com/KimYuki3/kci-vec-src/tree/main/clients/node#readme",
+  "keywords": [
+    "vector-search",
+    "nearest-neighbor",
+    "hnsw",
+    "embeddings",
+    "encryption",
+    "embedded"
+  ],
   "engines": {
     "node": ">=18"
   },

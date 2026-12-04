@@ -4,16 +4,18 @@
 const fs = require('fs');
 const path = require('path');
 
+// A binary that is there but does not load (a ready-made one on a system it was not built for) is passed
+// over and the next place is tried; the error names each place and why.
 function addon() {
   const tried = [];
   for (const p of [process.env.KCI_VEC_NODE,
                    path.join(__dirname, 'prebuilds', `${process.platform}-${process.arch}`, 'kci_vec.node'),
                    path.join(__dirname, 'build', 'kci_vec.node')]) {
     if (!p) continue;
-    if (fs.existsSync(p)) return require(p);
-    tried.push(p);
+    if (!fs.existsSync(p)) { tried.push(p + ' (not there)'); continue; }
+    try { return require(p); } catch (e) { tried.push(p + ' (' + String(e && e.message).split('\n')[0] + ')'); }
   }
-  throw new Error('kci-vec: the native part was not found (run "node build.js" in the package folder). Looked at: ' + tried.join(', '));
+  throw new Error('kci-vec: the native part could not be loaded (run "node build.js" in the package folder; it needs gcc / cc). Looked at: ' + tried.join('; '));
 }
 const lib = addon();
 

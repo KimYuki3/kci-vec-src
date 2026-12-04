@@ -359,6 +359,13 @@ static napi_value kn_seal(napi_env env, napi_callback_info info){ return kn_seal
 static napi_value kn_unseal(napi_env env, napi_callback_info info){ return kn_seal2(env,info,1); }
 
 NAPI_MODULE_INIT(){
+    /* built for AVX2 + FMA (the default of build.js, and the ready-made binaries): a CPU without them is told so here */
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__GNUC__)
+    __builtin_cpu_init();
+    if(!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")){
+        napi_throw_error(env,NULL,"kci_vec: this binary needs a CPU with AVX2 and FMA"); return NULL;
+    }
+#endif
     static const struct { const char *name; napi_callback fn; } f[] = {
         {"create",kn_create},{"close",kn_close},{"info",kn_info},{"add",kn_add},{"build",kn_build},{"buildAsync",kn_build_async},
         {"search",kn_search},{"searchAsync",kn_search_async},{"del",kn_del},{"compact",kn_compact},{"save",kn_save},{"load",kn_load},{"knn",kn_knn},

@@ -3,19 +3,19 @@
 Vector search inside your Node.js program. No server, no runtime dependencies; the index can be saved to an
 encrypted file. With nothing else given, a search misses no row.
 
-Not on npm yet: build it from this folder.
-
 ```sh
-npm install        # fetches node-api-headers (headers for the build) and builds build/kci_vec.node
-node test.js       # needs gcc (MinGW-w64 on Windows) or cc for the build; "node build.js" builds again
-node test_fuzz.js  # random indexes and changes, every answer against the exact one (about a minute)
+npm install kci-vec
 ```
 
-`npm pack` makes a package that stands alone (it carries the C sources); `npm install that.tgz` in another project
-builds it there.
+| Machine | What the install does |
+|---|---|
+| Windows x64, Linux x64 (glibc 2.28 or later) | uses the ready-made binary in the package: no compiler needed |
+| anything else (macOS, ARM, Alpine and other musl Linux, older Linux) | builds the C sources in the package: needs `gcc` or `cc` on the PATH |
+
+On x86-64 the CPU must have AVX2 and FMA (otherwise loading says so). Node.js 18 or later. Not tried on macOS.
 
 ```js
-const { KciVec } = require('./index.js');
+const { KciVec } = require('kci-vec');
 
 const v = new KciVec(3);                       // 3 dimensions, cosine
 v.addMany([1, 2, 3], [[1, 0, 0], [0, 1, 0], [0.9, 0.1, 0]]);
@@ -48,7 +48,7 @@ When the records have names of their own, a text and some fields, `Store` keeps 
 together (encrypted with a key). The vectors are yours (an embedding API, a model of your own).
 
 ```js
-const { Store } = require('./index.js');
+const { Store } = require('kci-vec');
 
 const s = new Store();                                   // { metric: 'l2' } or 'ip' for vectors whose length matters
 s.add([{ id: 'manual-12', vector: [0.1, 0.9, 0.2], text: 'How to reset the password', fields: { year: 2024, kind: 'manual' } },
@@ -70,7 +70,7 @@ No language model runs in the Node client: texts are kept and returned, not read
 Fields beside the vectors (genre, year, owner ...): keep them yourself, ask by a condition.
 
 ```js
-const { KciVec, where } = require('./index.js');
+const { KciVec, where } = require('kci-vec');
 
 const fields = new Map([[1, { genre: 'scifi', year: 2004 }], [2, { genre: 'crime', year: 2011 }], [3, { genre: 'scifi', year: 2019 }]]);
 const hits = v.search([1, 0, 0], 2, { filter: where.ids(fields, { genre: 'scifi', year: { $gte: 2010 } }) });
@@ -88,3 +88,14 @@ Limits
 - The partitioned lists, the quantized graph and the text layer of the Python client are not here.
 - A file saved here is read by the Python client and the other way round (the same format and keys).
 - Marked experimental: names and defaults may still change.
+
+From the source repository (the folder `clients/node`):
+
+```sh
+npm install        # fetches node-api-headers (headers for the build) and builds build/kci_vec.node
+node test.js       # needs gcc (MinGW-w64 on Windows) or cc for the build; "node build.js" builds again
+node test_store.js
+node test_fuzz.js  # random indexes and changes, every answer against the exact one (about a minute)
+```
+
+There the examples read `require('./index.js')`. `npm pack` makes the package (it carries the C sources).
