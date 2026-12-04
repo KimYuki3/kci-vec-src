@@ -60,7 +60,7 @@ kci-vec delete my_index notes/old.txt
 - Files are found by their words (nothing to download). Each answer shows how much of the question's words it holds; when even the best holds little, the command says so. `add --meaning`, given when the index is made, also searches by meaning (needs torch and transformers).
 - Text files in UTF-8 or Shift_JIS, Word (`.docx`), PowerPoint (`.pptx`) and Excel (`.xlsx`) files are read; PDF files when `pypdf` is installed (`pip install pypdf`). Other files are skipped and named. A file added again replaces its earlier text; a file that has not changed is not read again (`--again` reads it anyway). When a folder is added again, files that were moved, renamed or deleted since leave the index (`--keep` keeps them).
 - Every file carries the fields `path`, `name`, `ext`, `modified` (the day, `"2026-12-04"`) and `size`: `--where ext=.md`, `--where "modified>=2026-01-01"` (`=` `!=` `>` `>=` `<` `<=`; several `--where` must all hold). A whole condition may be given as JSON: `--where '{"ext": {"$in": [".md", ".txt"]}}'`.
-- `--ask-key` asks for a passphrase and encrypts the index (or set the environment variable `KCI_VEC_KEY`). `--json` gives the answers as JSON; `--lang en` cuts long English files better.
+- `--ask-key` asks for a passphrase and encrypts the index (or set the environment variable `KCI_VEC_KEY`). `--json` gives the answers as JSON. The language of a new index (`ja` or `en`: where long files are cut, and the models of `--meaning`) is taken from the files; `--lang` chooses it (up to 0.2.29 it was `ja` unless `--lang en` was given). Steps: [quickstart_cli.md](quickstart_cli.md).
 
 ### Put texts in and search
 
@@ -202,7 +202,8 @@ index = VectorStoreIndex.from_vector_store(store, embed_model=embed_model)
 
 - LlamaIndex makes the vectors with your `embed_model`; the store keeps them with the texts and the metadata. Everything stays in this process.
 - Filters (`MetadataFilters`): `==` `!=` `>` `>=` `<` `<=` `in` `nin` `any` `all` `contains` `text_match` `is_empty`, joined by and / or / not. `text_match_insensitive` is refused.
-- Only the default query mode is answered; `"mmr"`, `"hybrid"` and the others are refused by name.
+- Query modes: the default one and `"mmr"` (answers that are not all alike; `mmr_threshold`, `mmr_prefetch_factor` / `mmr_prefetch_k` through `vector_store_kwargs`; the scores stay the similarities to the question) are answered by every store.
+- `KciVecVectorStore(words=True)` also keeps the words of the texts: `"hybrid"` (embedding and words together; `alpha` 0 to 1, 1 = the embedding only) and `"text_search"` / `"sparse"` (words only, as written) are then answered. `lang="en"` for texts mainly in English. A store made without `words=True` refuses these and says so. The other modes are refused by name. (MMR and `words=True`: from 0.2.30.)
 - Metadata values: strings, numbers, True / False, None. `persist` writes a local folder (not through `fs=`). Scores are cosines: larger = nearer.
 - Tried with llama-index-core 0.14.26 (Linux, Windows).
 
@@ -226,6 +227,7 @@ ix = TextIndex.load("my_vectors", key="a passphrase")
 
 - `add(texts, vectors=...)`: one vector per text, compared by cosine. `texts` may be left out (`add(vectors=..., ids=...)`): then the index holds vectors, ids and fields.
 - `search(vector=...)`: the question's vector. Ids, `fields`, `where=`, `filter=`, `replace=True`, `delete` and the encrypted `save` work as for texts.
+- Vectors are compared by cosine. `TextIndex(mode="dense", dense="vectors", metric="l2")` compares by distance (the score is the squared distance: smaller = nearer), `metric="ip"` by inner product (larger = nearer); for vectors whose length carries meaning. (From 0.2.30. The LangChain and LlamaIndex stores stay cosine.)
 - With the words too: `TextIndex("en", dense="vectors", sparse="bm25")` and `search("the question", vector=v)`. Your vectors answer for the meaning, the words are matched as written.
 - A text is not cut into parts on the vector side: its one vector stands for all of it.
 - For the fine settings (L2 or inner product, the graph, memory) use `KciVec` below; it takes whole-number ids only.

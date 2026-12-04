@@ -12,7 +12,7 @@ Python 3.12。Linux は Ubuntu 24.04 の Python 3.12。合言葉を画面から�
 |---|---|
 | 機械 | Windows (x86-64)、Linux (x86-64)。macOS はこの手順ではまだ確かめていません |
 | Python | 3.8 以上 |
-| 入れるもの | `pip install kci-vec`。PDF も読ませるなら `pip install pypdf` も |
+| 入れるもの | `pip install kci-vec`。PDF も読ませるなら `pip install pypdf` も。Windows では 0.2.29 以降を (それより前の版は、日本語の名前の索引のファイルを違う場所に作ります) |
 
 言語モデルは要りません (何も落としてきません)。この形は「言葉の一致」で探します。
 
@@ -121,7 +121,7 @@ kci-vec search 意味の索引 "家で働いてもよいですか"
 - 道具は数百 MB あります。最初の 1 回、言語モデル (数百 MB) を落としてきます。そのあとは通信しません。
 - `--meaning` は索引を作るときに決めます (あとから替えるには、別の名前で作り直します)。
 - 文書を読ませるのに時間がかかります (言葉の一致の形より、ずっと)。
-- 英語の文書が主なら `--lang en` を付けて作ります。
+- 文書の言語 (日本語か英語か) は、0.2.30 からファイルの中身を見て決めます (`--lang ja` / `--lang en` で指定もできます。0.2.29 までは、英語の文書が主なら `--lang en` を付けて作ります)。
 
 ## うまくいかないとき
 
@@ -135,4 +135,4 @@ kci-vec search 意味の索引 "家で働いてもよいですか"
 | `… is encrypted: give the passphrase …` | `--ask-key` を付けるか、環境変数 `KCI_VEC_KEY` を |
 | `… was made from a program …` | Python のプログラムから作った索引は、このコマンドでは開けません |
 
-Python のプログラムから使う方法は [API_ja.md](API_ja.md) にあります。
+Python のプログラムから使う方法は [API_ja.md](API_ja.md) にあります。英語版は [quickstart_cli.md](quickstart_cli.md)。

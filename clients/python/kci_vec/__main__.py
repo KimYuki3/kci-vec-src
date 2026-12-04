@@ -215,6 +215,20 @@ def _id_of(ix, path):
     return None
 
 
+def _guess_lang(files):
+    """ja or en for a new index, from the first files that can be read (about 20,000 characters): ja when one letter
+    in ten is kana or a Chinese character."""
+    cjk = latin = seen = 0
+    for p in files[:50]:
+        t, _ = _read(p)
+        if not t: continue
+        t = t[:5000]; seen += len(t)
+        cjk += sum(1 for c in t if 0x3040 <= ord(c) <= 0x30ff or 0x4e00 <= ord(c) <= 0x9fff)       # kana, Chinese characters
+        latin += sum(1 for c in t if c.isascii() and c.isalpha())
+        if seen >= 20000: break
+    return "ja" if cjk + latin == 0 or cjk * 10 >= cjk + latin else "en"
+
+
 def cmd_add(a):
     from .text import TextIndex
     files = _files(a.paths, a.all)
@@ -226,6 +240,9 @@ def cmd_add(a):
     else:
         if os.path.exists(a.index) and (not os.path.isdir(a.index) or os.listdir(a.index)):
             raise Stop(f"{a.index} exists and is not an index; give a new folder name")
+        if a.lang is None:
+            a.lang = _guess_lang(files)
+            if a.lang != "ja": print(f"language: {a.lang} (taken from the files; --lang ja chooses the other)", file=sys.stderr)
         try:
             ix = TextIndex(a.lang, verbose=False) if a.meaning else TextIndex(a.lang, mode="sparse", sparse="bm25", verbose=False)
         except ValueError as e:
@@ -389,7 +406,7 @@ def main(argv=None):
     def keyed(x): x.add_argument("--ask-key", action="store_true", help="ask for the passphrase of an encrypted index (or set KCI_VEC_KEY)")
     x = sub.add_parser("add", help="put files or folders into an index (made when it is not there)")
     x.add_argument("index"); x.add_argument("paths", nargs="+", metavar="file_or_folder")
-    x.add_argument("--lang", default="ja", help="ja (default) or en: how long files are cut, and the language model of --meaning")
+    x.add_argument("--lang", default=None, help="ja or en, for a new index: how long files are cut, and the language model of --meaning (default: taken from the files)")
     x.add_argument("--meaning", action="store_true", help="also search by meaning (needs torch and transformers; chosen when the index is made)")
     x.add_argument("--all", action="store_true", help="take files of every ending from folders, not only the usual text endings")
     x.add_argument("--again", action="store_true", help="read files again even when their size and time have not changed")

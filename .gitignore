@@ -11,3 +11,4 @@ __pycache__/
 *.kv
 !tests/data/*.kv
 !pg/test_pg1.sql
+!pg/test_pg_fuzz.py

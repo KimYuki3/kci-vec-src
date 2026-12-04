@@ -81,7 +81,7 @@ refused(lambda: ask(s, "tea", filters=F(f("kind", "DRINK", FilterOperator.TEXT_M
 check(ask(s, "apples", k=9, node_ids=["b", "d", "zzz"]).ids == ["d", "b"], "node_ids narrow the answer")
 check(len(ask(s, "apples", k=9, node_ids=[], doc_ids=[]).ids) == 4 and ask(s, "apples", k=9, node_ids=["zzz"]).ids == [], "empty node_ids / doc_ids mean not given (a retriever sends []); ids that are not there answer nothing")
 check(set(ask(s, "apples", k=9, doc_ids=["drink.txt"]).ids) == {"b", "c"} and ask(s, "apples", k=9, doc_ids=["none.txt"]).ids == [], "doc_ids narrow the answer")
-refused(lambda: s.query(VectorStoreQuery(query_embedding=vec("x"), mode=VectorStoreQueryMode.MMR)), "the mode mmr is refused by name", "mmr")
+refused(lambda: s.query(VectorStoreQuery(query_embedding=vec("x"), mode=VectorStoreQueryMode.HYBRID, query_str="x")), "the mode hybrid is refused by name", "hybrid")
 refused(lambda: s.query(VectorStoreQuery(query_str="x")), "a query without an embedding is refused", "query_embedding")
 refused(lambda: s.query(VectorStoreQuery(query_embedding=[1.0, 2.0])), "an embedding of another length is refused")
 refused(lambda: s.add([TextNode(id_="e", text="no vector")]), "a node without an embedding is refused", "embedding")
@@ -146,6 +146,111 @@ try:
 finally:
     shutil.rmtree(d, ignore_errors=True)
 s.clear(); check(len(s) == 0 and ask(s, "apples").ids == [], "clear")
+
+def vec2(t):
+    """vec with a little of its own for every text: no two texts are equally near anything (ties would be chosen in any order)"""
+    return (np.array(vec(t), dtype=np.float32) + 0.05 * np.random.default_rng(zlib.crc32(t.encode())).random(96, dtype=np.float32)).tolist()
+class Words2(Words):
+    def _get_text_embedding(self, text): return vec2(text)
+    def _get_query_embedding(self, query): return vec2(query)
+    async def _aget_query_embedding(self, query): return vec2(query)
+def node2(id, text, **meta): return TextNode(id_=id, text=text, metadata=meta, embedding=vec2(text))
+def ask2(store, text, k=3, **kw): return store.query(VectorStoreQuery(query_embedding=vec2(text), similarity_top_k=k, **kw))
+def mmr_ref(texts, q, k, lam, fetch):
+    """the same choice worked out here from the vectors given: the fetch nearest, then one by one"""
+    m = np.array([vec2(t) for t in texts.values()], dtype=np.float64); m /= np.linalg.norm(m, axis=1, keepdims=True)
+    qv = np.array(vec2(q), dtype=np.float64); qv /= np.linalg.norm(qv); near = m @ qv; names = list(texts)
+    cand = sorted(range(len(names)), key=lambda i: -near[i])[:fetch]; chosen = [cand[0]]; rest = cand[1:]
+    while rest and len(chosen) < k:
+        j = max(rest, key=lambda i: lam * near[i] - (1 - lam) * max(m[i] @ m[c] for c in chosen)); chosen.append(j); rest.remove(j)
+    return [names[i] for i in chosen], [float(near[i]) for i in chosen]
+def mmr(store, text, k=3, **kw): return store.query(VectorStoreQuery(query_embedding=vec2(text), similarity_top_k=k, mode=VectorStoreQueryMode.MMR), **kw)
+T = {"a1": "red apples from the north orchard", "a2": "red apples from the south orchard", "a3": "red apples from the east orchard",
+     "p": "apple pie baked with red apples and sugar", "j": "apple juice pressed in autumn", "t": "green tea and black tea", "c": "hot black coffee"}
+rng = np.random.default_rng(5)
+for i in range(60): T[f"x{i}"] = " ".join(rng.choice(["red", "apples", "pie", "tea", "juice", "orchard", "sugar", "north", "river", "stone", "cloud", "paper", "wheel", "lamp"], size=5).tolist()) + f" w{i}"
+m = KciVecVectorStore(); m.add([node2(i, t, kind="x" if i.startswith("x") else "named") for i, t in T.items()])
+plain3 = ask2(m, "red apples from the orchard", k=3).ids
+check(set(plain3) == {"a1", "a2", "a3"}, f"the plain order answers three texts that are nearly the same ({plain3})")
+r = mmr(m, "red apples from the orchard", k=3, mmr_threshold=0.3)
+check(r.ids[0] == plain3[0] and len(set(r.ids) & {"a1", "a2", "a3"}) < 3 and len(r.ids) == 3, f"mmr: the nearest first, then not all three of them ({r.ids})")
+bad = 0
+for q in ("red apples orchard", "apple pie sugar", "black tea", "river stone cloud", "juice in autumn"):
+    for k, lam, kw, fetch in ((3, 0.3, {}, 12), (5, 0.5, {}, 20), (4, 0.0, {"mmr_prefetch_k": 9}, 9), (4, 0.7, {"mmr_prefetch_factor": 2}, 8), (6, 1.0, {}, 24)):
+        got = mmr(m, q, k=k, mmr_threshold=lam, **kw); want, sims = mmr_ref(T, q, k, lam, fetch)
+        if got.ids != want or not np.allclose(got.similarities, sims, atol=2e-3): bad += 1; print("  ", q, k, lam, got.ids, want)
+check(bad == 0, f"mmr: the same choice and scores as worked out from the vectors, 25 questions and settings ({bad} differ)")
+check(mmr(m, "red apples orchard", k=5, mmr_threshold=1.0).ids == ask2(m, "red apples orchard", k=5).ids, "mmr_threshold 1 is the plain order")
+check(mmr(m, "red apples orchard", k=5).ids == mmr_ref(T, "red apples orchard", 5, 0.5, 20)[0], "without mmr_threshold: 0.5")
+got = m.query(VectorStoreQuery(query_embedding=vec2("red apples"), similarity_top_k=4, mode=VectorStoreQueryMode.MMR, filters=F(f("kind", "named"))), mmr_threshold=0.2).ids
+check(len(got) == 4 and all(not i.startswith("x") for i in got), f"mmr with filters: only nodes that pass ({got})")
+check(len(mmr(m, "red apples", k=500).ids) == len(T) and mmr(m, "red apples", k=1).ids == ask2(m, "red apples", k=1).ids, "mmr: k above the number of nodes, k = 1")
+refused(lambda: mmr(m, "x", mmr_threshold=1.5), "mmr_threshold above 1 is refused", "mmr_threshold")
+refused(lambda: mmr(m, "x", mmr_prefetch_factor=0.5), "mmr_prefetch_factor below 1 is refused", "mmr_prefetch")
+for i in ("a2", "x3", "x40"): del T[i]
+m.delete_nodes(node_ids=["a2", "x3", "x40"]); T["new"] = "red apples kept in a cold cellar"; m.add([node2("new", T["new"], kind="named")])
+T["a1"] = "red apples sold at the market"; m.add([node2("a1", T["a1"], kind="named")])
+bad = 0
+for q in ("red apples orchard", "apple pie sugar", "black tea", "cold cellar market"):
+    got = mmr(m, q, k=4, mmr_threshold=0.4); want, sims = mmr_ref(T, q, 4, 0.4, 16)
+    if got.ids != want or not np.allclose(got.similarities, sims, atol=2e-3): bad += 1; print("  ", q, got.ids, want)
+check(bad == 0, f"mmr after nodes were deleted, added and replaced: still the same choice ({bad} differ)")
+d = tempfile.mkdtemp(prefix="kv_li_mmr_")
+try:
+    m.persist(os.path.join(d, "s")); m2 = KciVecVectorStore.from_persist_path(os.path.join(d, "s"))
+    check(mmr(m2, "red apples orchard", k=4, mmr_threshold=0.4).ids == mmr(m, "red apples orchard", k=4, mmr_threshold=0.4).ids, "mmr on a store opened again")
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+ix = VectorStoreIndex.from_vector_store(m, embed_model=Words2())
+got = [g.node.node_id for g in ix.as_retriever(similarity_top_k=4, vector_store_query_mode="mmr", vector_store_kwargs={"mmr_threshold": 0.4}).retrieve("red apples orchard")]
+check(got == mmr_ref(T, "red apples orchard", 4, 0.4, 16)[0], f"as_retriever(vector_store_query_mode='mmr') ({got})")
+
+def hy(store, text, k=3, mode=VectorStoreQueryMode.HYBRID, emb=True, q=None, **kw):
+    return store.query(VectorStoreQuery(query_embedding=vec(q or text) if emb else None, query_str=text, similarity_top_k=k, mode=mode, **kw))
+H = {"apple": ("red apples from the orchard", "fruit"), "part": ("spare part number KX-204B, see the invoice", "office"), "tea": ("green tea and black tea", "drink"),
+     "leave": ("有給休暇は入社半年後に10日付与されます", "office"), "coffee": ("hot black coffee in the morning", "drink"), "pie": ("apple pie with sugar", "fruit")}
+for lang in ("ja", "en"):
+    w = KciVecVectorStore(words=True, lang=lang); w.add([node(i, t, kind=kd) for i, (t, kd) in H.items()])
+    plain = KciVecVectorStore(); plain.add([node(i, t, kind=kd) for i, (t, kd) in H.items()])
+    a, b = ask(w, "black tea", k=4), ask(plain, "black tea", k=4)
+    check(a.ids == b.ids and np.allclose(a.similarities, b.similarities, atol=1e-5), f"[{lang}] words=True, the default mode: the same answers and scores as a store without the words")
+    check(hy(w, "KX-204B", k=1, mode=VectorStoreQueryMode.TEXT_SEARCH, emb=False).ids == ["part"] and hy(w, "KX-204B", k=1, mode=VectorStoreQueryMode.SPARSE).ids == ["part"], f"[{lang}] text_search / sparse: found by the word as written, with or without an embedding")
+    check(hy(w, "有給休暇", k=1, mode=VectorStoreQueryMode.TEXT_SEARCH, emb=False).ids == ["leave"], f"[{lang}] text_search: Japanese words")
+    r = hy(w, "KX-204B", k=3, q="black tea")                 # the words say "part", the embedding says "tea"
+    check(set(r.ids[:2]) == {"part", "tea"} and len(r.ids) == 3, f"[{lang}] hybrid: the best of the words and the best of the embedding lead ({r.ids})")
+    check(hy(w, "KX-204B", k=3, q="black tea", alpha=1.0).ids == ask(w, "black tea", k=3).ids, f"[{lang}] hybrid, alpha 1: the embedding alone")
+    check(hy(w, "KX-204B", k=3, q="black tea", alpha=0.0).ids == hy(w, "KX-204B", k=3, mode=VectorStoreQueryMode.TEXT_SEARCH, emb=False).ids, f"[{lang}] hybrid, alpha 0: the words alone")
+    check(hy(w, "KX-204B", k=3, q="black tea", filters=F(f("kind", "drink"))).ids[0] == "tea" and "part" not in hy(w, "KX-204B", k=3, q="black tea", filters=F(f("kind", "drink"))).ids, f"[{lang}] hybrid with filters")
+    check(w.client.w_dense == 0.4, f"[{lang}] the weight inside is as it was after the calls")
+    got = w.query(VectorStoreQuery(query_embedding=vec("red apples orchard"), similarity_top_k=2, mode=VectorStoreQueryMode.MMR), mmr_threshold=0.5).ids
+    check(got[0] == "apple" and len(got) == 2, f"[{lang}] mmr on a store with the words ({got})")
+    refused(lambda: hy(w, "x", alpha=1.5), f"[{lang}] alpha above 1 is refused", "alpha")
+    refused(lambda: w.query(VectorStoreQuery(query_embedding=vec("x"), mode=VectorStoreQueryMode.HYBRID)), f"[{lang}] hybrid without query_str is refused", "query_str")
+    refused(lambda: hy(w, "tea", emb=False), f"[{lang}] hybrid without an embedding is refused", "query_embedding")
+    refused(lambda: w.query(VectorStoreQuery(query_embedding=vec("x"), query_str="x", mode=VectorStoreQueryMode.SEMANTIC_HYBRID)), f"[{lang}] the mode semantic_hybrid is refused by name", "semantic_hybrid")
+    refused(lambda: hy(plain, "tea"), f"[{lang}] a store without the words refuses hybrid and says how to make one", "words=True")
+    w.add([node("part", "spare part number ZZ-9, see the invoice", kind="office")]); w.delete_nodes(node_ids=["coffee"])
+    check(hy(w, "KX-204B", k=3, mode=VectorStoreQueryMode.TEXT_SEARCH, emb=False).ids == [] and hy(w, "ZZ-9", k=1, mode=VectorStoreQueryMode.TEXT_SEARCH, emb=False).ids == ["part"]
+          and "coffee" not in hy(w, "coffee", k=6, q="hot black coffee").ids, f"[{lang}] a node replaced or deleted: its old words are gone")
+    d = tempfile.mkdtemp(prefix="kv_li_hy_")
+    try:
+        w.persist(os.path.join(d, "s")); raw = b"".join(open(os.path.join(d, "s", x), "rb").read() for x in os.listdir(os.path.join(d, "s")))
+        w2 = KciVecVectorStore.from_persist_path(os.path.join(d, "s"))
+        check(hy(w2, "ZZ-9", k=3, q="black tea").ids == hy(w, "ZZ-9", k=3, q="black tea").ids and hy(w2, "有給休暇", k=1, mode=VectorStoreQueryMode.TEXT_SEARCH, emb=False).ids == ["leave"], f"[{lang}] a store with the words, saved and opened again: the same answers")
+        w2.add([node("new", "a brand new stapler", kind="office")]); check(hy(w2, "stapler", k=1, mode=VectorStoreQueryMode.TEXT_SEARCH, emb=False).ids == ["new"], f"[{lang}] and takes more nodes")
+        w2.clear(); w2.add([node("only", "one lonely lighthouse")]); check(hy(w2, "lighthouse", k=1, mode=VectorStoreQueryMode.TEXT_SEARCH, emb=False).ids == ["only"], f"[{lang}] clear() keeps the kind of the store")
+        k = KciVecVectorStore(words=True, lang=lang, key="a key"); k.add([node(i, t, kind=kd) for i, (t, kd) in H.items()]); k.persist(os.path.join(d, "k"))
+        raw = b"".join(open(os.path.join(d, "k", x), "rb").read() for x in os.listdir(os.path.join(d, "k")))
+        check(b"KX-204B" not in raw and b"orchard" not in raw and "有給".encode() not in raw, f"[{lang}] with a key: the texts and words are not readable in the folder")
+        check(hy(KciVecVectorStore.from_persist_path(os.path.join(d, "k"), key="a key"), "KX-204B", k=1, mode=VectorStoreQueryMode.TEXT_SEARCH, emb=False).ids == ["part"], f"[{lang}] and opens with the key")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+w = KciVecVectorStore(words=True, lang="en")
+ix = VectorStoreIndex([TextNode(id_=i, text=t) for i, (t, kd) in H.items()], storage_context=StorageContext.from_defaults(vector_store=w), embed_model=Words())
+got = [g.node.node_id for g in ix.as_retriever(similarity_top_k=2, vector_store_query_mode="hybrid", alpha=0.5).retrieve("KX-204B invoice")]
+check(got[0] == "part", f"as_retriever(vector_store_query_mode='hybrid') ({got})")
+got = [g.node.node_id for g in ix.as_retriever(similarity_top_k=1, vector_store_query_mode="text_search").retrieve("KX-204B")]
+check(got == ["part"], f"as_retriever(vector_store_query_mode='text_search') ({got})")
 
 print("test_llamaindex.py: " + ("all OK" if not fails else f"{fails} FAILED"))
 sys.exit(1 if fails else 0)

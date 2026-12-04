@@ -260,7 +260,7 @@ class TextIndex:
 
     def __init__(self, lang="ja", mode="hybrid", dense=None, sparse=None, sparse_dim=None, w_dense=None, keep_text=True, verbose=True,
                  chunk=None, overlap=None, dense_chunk=None, dedup=False, device=None, phrase=False, phrase_depth=1000,
-                 phrase_stop=None, phrase_common=None, sparse_blocks=False):
+                 phrase_stop=None, phrase_common=None, sparse_blocks=False, metric="cosine"):
         if mode not in ("hybrid", "dense", "sparse"):
             raise ValueError("mode must be 'hybrid', 'dense' or 'sparse'")
         # dedup=True: texts that repeat (boilerplate, empty fields) are kept once on the dense side (kci_vec_set_dedup).
@@ -271,6 +271,10 @@ class TextIndex:
         if isinstance(dense, str):
             if dense != "vectors": raise ValueError("dense= as a word can only be 'vectors'")
             dense = Vectors()
+        if metric not in ("cosine", "l2", "ip"): raise ValueError("metric must be 'cosine', 'l2' or 'ip'")
+        if metric != "cosine" and not (isinstance(dense, Vectors) and mode != "sparse"):
+            raise ValueError("metric= is for an index of your own vectors (dense='vectors'); the language models are compared by cosine")
+        self.metric = metric
         self.dedup, self.device = bool(dedup), device
         self.sparse_blocks = bool(sparse_blocks)
         # in which the question's own words stand as written come first (_phrase_order). Needs the texts (keep_text).
@@ -335,7 +339,8 @@ class TextIndex:
         those. search(where=) asks by them, a hit carries them as hit.fields, set_fields() changes them.
         replace: True = an id that is already in the index is replaced by the new text (and its new fields; the old
         fields go with the old text).
-        vectors: for an index made with dense="vectors", one vector per text, [len(texts), dim], compared by cosine.
+        vectors: for an index made with dense="vectors", one vector per text, [len(texts), dim], compared by cosine
+        (or as metric= of TextIndex says: "l2" the squared distance, smaller = nearer; "ip" the inner product).
         A text is not cut into parts on that side (its vector stands for all of it). texts may be left out: then
         the index holds vectors, ids and fields only."""
         own = isinstance(self._dense_fn, Vectors) and self.mode != "sparse"
@@ -429,7 +434,7 @@ class TextIndex:
             fd, dv, fs, rows = ahead[bn] if ahead is not None else read(fb)
             if fd:
                 ib = [f[0] for f in fd]
-                if self.vec is None: self.vec = KciVec(dv.shape[1], M=16, efc=200, rerank=200, dedup=self.dedup)
+                if self.vec is None: self.vec = KciVec(dv.shape[1], M=16, efc=200, rerank=200, dedup=self.dedup, metric=self.metric)
                 if self._built:
                     for i, v in zip(ib, dv): self.vec.insert(i, v)
                 else:
@@ -898,7 +903,9 @@ class TextIndex:
             except OSError as e:
                 raise RuntimeError(f"load: sparse_state.bin is missing ({e})") from e
             ix._sparse_fn.load_state(raw_state if kb is None else unseal(raw_state, kb))
-        if meta["mode"] != "sparse": ix.vec = KciVec.load(os.path.join(path, "dense.kvec"), key=kb, rerank=200)
+        if meta["mode"] != "sparse":
+            ix.vec = KciVec.load(os.path.join(path, "dense.kvec"), key=kb, rerank=200)
+            ix.metric = ix.vec.metric
         if meta["mode"] != "dense":  ix.sps = KciSparse.load(os.path.join(path, "sparse.kcs"), key=kb)
         ix._ids = set(int(i) for i in meta["ids"]); ix._next = int(meta["next"]); ix._blocks = bool(meta["blocks"]); ix._built = True
         ix.sparse_blocks = bool(meta.get("sparse_blocks", False))

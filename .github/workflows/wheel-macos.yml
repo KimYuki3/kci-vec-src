@@ -13,8 +13,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: machine
@@ -44,7 +44,7 @@ jobs:
           for t in test_filter_large.py test_calibrate.py test_near_equal.py test_knn_graph.py test_score_exact.py test_half_exact.py test_threads.py test_fuzz_defaults.py test_fuzz_sparse.py test_where.py test_cli.py test_text_exact.py; do python $t > t.out || { cat t.out; exit 1; }; tail -1 t.out; done
           python run_doc_code.py API.md notext | tail -6
           python -c "from kci_vec.text import TextIndex; ix = TextIndex('en', mode='sparse', sparse='bm25', verbose=False); ix.add(['paid leave is ten days', 'expenses close at month end']); print(ix.search('how many days of leave', k=1)[0].text)"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.os }}
           path: ${{ runner.temp }}/whl/dist/*.whl

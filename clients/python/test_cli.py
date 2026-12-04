@@ -244,6 +244,14 @@ try:
     rc, out, err = run("add", mx, other, "--all")
     check(rc == 0 and "1 removed" in out and "2 files in the index" in out, f"a folder whose only file cannot be read: the gone file still leaves ({out.strip()})")
 
+    lj = os.path.join(tmp, "lang_ja"); os.makedirs(lj)
+    with open(os.path.join(lj, "a.txt"), "w", encoding="utf-8") as f: f.write("有給休暇は入社半年後に10日付与されます。申請は3営業日前までに上長へ。 See also the HR portal.")
+    le = os.path.join(tmp, "lang_en"); os.makedirs(le)
+    with open(os.path.join(le, "a.txt"), "w", encoding="utf-8") as f: f.write("Paid leave is ten days after six months. Ask your manager (上長) three days ahead.")
+    for src, flag, want, what in ((le, (), "language en", "English files: en"), (lj, (), "language ja", "Japanese files (with some English): ja"),
+                                  (le, ("--lang", "ja"), "language ja", "--lang ja is kept"), (lj, ("--lang", "en"), "language en", "--lang en is kept")):
+        li = os.path.join(tmp, "li_" + str(abs(hash((src, flag))))); rc, out, err = run("add", li, src, *flag); rc2, out2, err2 = run("info", li)
+        check(rc == 0 and rc2 == 0 and want in out2 and (("language: en" in err) == (want == "language en" and not flag)), f"a new index, {what} ({out2.strip().splitlines()[0][-45:]})")
     # encrypted
     ex = os.path.join(tmp, "locked")
     rc, out, err = run("add", ex, docs, env={"KCI_VEC_KEY": "合言葉 one"})

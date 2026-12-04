@@ -402,5 +402,45 @@ try:
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
+mr = np.random.default_rng(23); MX = (mr.standard_normal((400, 16)) * mr.uniform(0.3, 3.0, size=(400, 1))).astype(np.float32)
+mn = [f"m-{i:03d}" for i in range(400)]; mq = [(MX[j] + 0.4 * mr.standard_normal(16)).astype(np.float32) for j in (3, 77, 150, 311, 399)]
+def truth(q, metric, k, keep=None):
+    if metric == "l2": sc = ((MX - q) ** 2).sum(axis=1)
+    elif metric == "ip": sc = -(MX @ q)
+    else: sc = -(MX @ q) / (np.linalg.norm(MX, axis=1) * np.linalg.norm(q))
+    order = [j for j in np.argsort(sc, kind="stable") if keep is None or keep(j)][:k]
+    return [mn[j] for j in order], [float(sc[j]) if metric == "l2" else -float(sc[j]) for j in order]
+orders = {}
+for metric in ("cosine", "l2", "ip"):
+    mi = TextIndex(mode="dense", dense="vectors", metric=metric, verbose=False)
+    mi.add([f"text {n}" for n in mn], ids=mn, vectors=MX, fields=[{"n": i, "even": i % 2 == 0} for i in range(400)])
+    bad = 0
+    for q in mq:
+        got = mi.search(vector=q, k=10); want, sc = truth(q, metric, 10)
+        if [h.id for h in got] != want or not np.allclose([h.score for h in got], sc, rtol=2e-3, atol=2e-3): bad += 1
+        got = mi.search(vector=q, k=5, where={"even": True, "n": {"$gte": 100}})
+        if [h.id for h in got] != truth(q, metric, 5, keep=lambda j: j % 2 == 0 and j >= 100)[0]: bad += 1
+    check(bad == 0, f"metric={metric!r}: the 10 nearest and their scores as worked out from the vectors, with and without where= ({bad} of 10 differ)")
+    orders[metric] = [h.id for h in mi.search(vector=mq[0], k=10)]
+    mi.add(["a new text"], ids=["m-003"], vectors=MX[200:201] * 0.9, replace=True); mi.delete("m-077")
+    keep, MX = MX, MX.copy(); MX[3] = keep[200] * 0.9         # the truth for the changed index
+    got = [h.id for h in mi.search(vector=mq[0], k=10)]; want = truth(mq[0], metric, 10, keep=lambda j: j != 77)[0]; MX = keep
+    check(got == want and "m-077" not in mi.ids() and len(mi) == 399 and mi.metric == metric, f"metric={metric!r}: after a replace and a delete, still the 10 nearest")
+    dm = tempfile.mkdtemp(prefix="kv_metric_")
+    try:
+        mi.save(os.path.join(dm, "i"), key="k"); mb = TextIndex.load(os.path.join(dm, "i"), key="k", verbose=False)
+        a1 = [(h.id, round(h.score, 3)) for h in mi.search(vector=mq[1], k=8)]; b1 = [(h.id, round(h.score, 3)) for h in mb.search(vector=mq[1], k=8)]
+        check(a1 == b1 and mb.metric == metric, f"metric={metric!r}: saved and opened again, the same answers; the metric is read from the file")
+    finally:
+        shutil.rmtree(dm, ignore_errors=True)
+check(orders["cosine"] != orders["l2"] and orders["cosine"] != orders["ip"] and orders["l2"] != orders["ip"], "the three metrics order these vectors differently (the test can tell them apart)")
+hm = TextIndex("en", mode="hybrid", dense="vectors", sparse="bm25", metric="l2", verbose=False)
+hm.add([f"text {n} " + ("zebra" if i == 250 else "") for i, n in enumerate(mn)], ids=mn, vectors=MX)
+got = [h.id for h in hm.search("zebra", vector=mq[0], k=3)]
+check(set(got[:2]) == {"m-250", truth(mq[0], "l2", 1)[0][0]}, f"metric='l2' in a hybrid index: the nearest by distance and the text with the word lead ({got})")
+refused(lambda: TextIndex(mode="dense", dense="vectors", metric="dot"), "another word for metric= is refused", "metric")
+refused(lambda: TextIndex("ja", mode="sparse", sparse="bm25", metric="l2"), "metric= without vectors of your own is refused", "dense='vectors'")
+refused(lambda: TextIndex(mode="dense", dense=lambda t, q: np.zeros((len(t), 4), dtype=np.float32), metric="ip"), "metric= with a dense= function is refused", "dense='vectors'")
+
 print("test_where.py:", "all OK" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

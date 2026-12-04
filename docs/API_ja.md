@@ -200,7 +200,8 @@ index = VectorStoreIndex.from_vector_store(store, embed_model=embed_model)
 
 - ベクトルは LlamaIndex が `embed_model` で作り、この保管先が文章・付けた情報と一緒に持ちます。データはこのプロセスの外に出ません。
 - 絞り込み (`MetadataFilters`): `==` `!=` `>` `>=` `<` `<=` `in` `nin` `any` `all` `contains` `text_match` `is_empty` と、and / or / not。`text_match_insensitive` は断ります。
-- 答えるのは既定の探し方だけです。`"mmr"`・`"hybrid"` などは、名前を挙げて断ります。
+- 探し方: 既定のものと `"mmr"` (似たものばかりにならない答え。`mmr_threshold`、`mmr_prefetch_factor` / `mmr_prefetch_k` は `vector_store_kwargs` で渡す。点数は質問との近さのまま) は、どの保管先でも答えます。
+- `KciVecVectorStore(words=True)` で作ると、文章の単語も持ちます。`"hybrid"` (ベクトルと単語の両方。`alpha` は 0〜1、1 = ベクトルだけ) と `"text_search"` / `"sparse"` (単語だけ、書かれたとおりに照らす) に答えます。英語が主なら `lang="en"`。`words=True` なしの保管先はこれらを断り、作り方を言います。ほかの探し方は名前を挙げて断ります。(MMR と `words=True` は 0.2.30 から。)
 - 付けた情報の値: 文字列、数、True / False、None。`persist` は手元のフォルダに書きます (`fs=` は使いません)。点数は cosine で、大きいほど近い。
 - 確かめたのは llama-index-core 0.14.26 (Linux、Windows) です。
 
@@ -224,6 +225,7 @@ ix = TextIndex.load("my_vectors", key="a passphrase")
 
 - `add(texts, vectors=...)`: 文章 1 つにベクトル 1 つ。cosine で比べます。`texts` は省けます (`add(vectors=..., ids=...)`)。そのときはベクトルと番号と付帯情報だけの索引になります。
 - `search(vector=...)`: 質問のベクトルを渡します。番号、`fields`、`where=`、`filter=`、`replace=True`、`delete`、暗号化した `save` は、文章のときと同じです。
+- ベクトルは cosine で比べます。`TextIndex(mode="dense", dense="vectors", metric="l2")` は距離で (点数は距離の 2 乗で、小さいほど近い)、`metric="ip"` は内積で (大きいほど近い) 比べます。長さに意味のあるベクトル向けです。(0.2.30 から。LangChain・LlamaIndex の部品は cosine のままです。)
 - 言葉の一致も合わせる: `TextIndex("ja", dense="vectors", sparse="bm25")` で作り、`search("質問の文", vector=v)`。意味は自分のベクトルで、言葉は書いてあるとおりに探します。
 - ベクトルの側では文章を切り分けません (1 つのベクトルが文章全体を表します)。
 - 細かい設定 (L2 や内積、グラフ、メモリ) が要るときは、下の `KciVec` を使います。そちらの番号は整数だけです。
