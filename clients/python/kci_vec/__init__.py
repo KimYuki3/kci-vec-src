@@ -912,6 +912,7 @@ class KciVec:
             own = big and (ef is not None or nprobe is not None or rerank_n is not None or getattr(self, "_prefer", None) is not None)
             if not own:
                 return self.search_exact(query, k=k, threads=self.exact_threads or (0 if big else 1), filter=filter)
+        self._warn_i8(3)
         cb, ctx, m, _keep = self._filter(filter)
         if m == 0:
             return []
@@ -1151,6 +1152,16 @@ class KciVec:
             return 0
         return int(self.lib.kci_vec_exact_short_m(self._v))
 
+    def _warn_i8(self, level):
+        """without floats or halves (rerank=0) the rows are compared on their 1-byte codes: said once an index."""
+        if (not getattr(self, "_warned_i8", False) and hasattr(self.lib, "kci_vec_has_floats")
+                and self.lib.kci_vec_count(self._v) > 0
+                and self.lib.kci_vec_has_floats(self._v) != 1 and not self._halves()):
+            self._warned_i8 = True
+            warnings.warn("kci_vec: this index keeps no floats (rerank=0): search() and search_exact() can miss rows "
+                          "the floats would rank in; give rerank > 0 at creation for the exact answer",
+                          RuntimeWarning, stacklevel=level)
+
     def search_exact(self, query, k=10, threads=0, filter=None):
         """The exact answer: no row is missed (ground truth, or when a miss is not acceptable). On a built index with
         the floats kept it costs less than comparing the query with every float vector and returns the same answer.
@@ -1158,13 +1169,7 @@ class KciVec:
         (fewer than k when fewer ids pass). A callable filter is called from this thread only (threads is taken as 1
         then)."""
         _, q = self._qvec(query)
-        if (not getattr(self, "_warned_i8", False) and hasattr(self.lib, "kci_vec_has_floats")
-                and self.lib.kci_vec_count(self._v) > 0
-                and self.lib.kci_vec_has_floats(self._v) != 1 and not self._halves()):
-            self._warned_i8 = True
-            warnings.warn("kci_vec: this index keeps no floats (rerank=0): search() and search_exact() can miss rows "
-                          "the floats would rank in; give rerank > 0 at creation for the exact answer",
-                          RuntimeWarning, stacklevel=2)
+        self._warn_i8(3)
         k = _k1(k, "search_exact")
         cb, ctx, m, _keep = self._filter(filter)
         if m == 0:

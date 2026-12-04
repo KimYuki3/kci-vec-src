@@ -10,7 +10,7 @@
 | 形 | C のファイル 1 つ (`kci_vec.c` + `kci_vec.h`)。ほかのライブラリに依存しません。Python からも呼べます |
 | 向く場面 | 社内のシステム、手元の端末、製品に組み込む検索。データを外のサービスに預けられない所 |
 | 大きさの目安 | 数万〜数百万件。探すのは 1 次元 1 バイトの行の上です。既定では、上位の候補を正確に比べ直すために float のベクトルも持ちます。`rerank=0` にすると 1 バイトの行だけになり、メモリは float の約 4 分の 1 ですが、取りこぼしが増えます |
-| いまの版 | 0.2.27 (2026-12-04)。版ごとの変更は [配布のページ](https://github.com/KimYuki3/kci-vec-dist/releases)。評価用の配布物 (wheel) は [kci-vec-dist](https://github.com/KimYuki3/kci-vec-dist) |
+| いまの版 | 0.2.28 (2026-12-04)。版ごとの変更は [配布のページ](https://github.com/KimYuki3/kci-vec-dist/releases)。評価用の配布物 (wheel) は [kci-vec-dist](https://github.com/KimYuki3/kci-vec-dist) |
 | 段階 | 研究段階です。数字はすべて開発者自身の計測で、第三者の確認はまだ受けていません |
 
 ## 最初の 10 分: 文章を入れて、質問する
@@ -36,7 +36,9 @@ ix.save("my_index", key="合言葉")          # 索引も本文も暗号化し�
 
 入れる所から、自分のファイルを入れて保存し、開き直して質問する所までの手順は
 **[docs/quickstart_text_ja.md](docs/quickstart_text_ja.md)** にあります (まっさらな環境で、上から順に打って確かめた手順です)。
-この層 (`kci_vec.text`) は実験的です。言語モデルを使う形で動かして確かめたのは Linux だけです。Windows と macOS では、モデルを使わない設定 (`mode="sparse", sparse="bm25"`) だけを確かめています。
+この層 (`kci_vec.text`) は実験的です。言語モデルを使う形は、Linux と Windows 11 (x86-64) で動かして確かめました。macOS では、モデルを使わない設定 (`mode="sparse", sparse="bm25"`) だけを確かめています。
+
+コードを書かずに使う (0.2.28 から): `kci-vec add 索引 書類` でフォルダの文書 (テキスト・Word・PowerPoint・Excel、`pypdf` があれば PDF) を入れ、`kci-vec search 索引 "有給休暇は何日"` で質問します。手順は **[docs/quickstart_cli_ja.md](docs/quickstart_cli_ja.md)** に。文章に付ける情報 (`where=`)、文字列の番号、LangChain・LlamaIndex から使う部品は [docs/API_ja.md](docs/API_ja.md) にあります。
 
 自分でベクトルを用意する使い方は、下の「使い方」にあります。
 

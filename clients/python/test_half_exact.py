@@ -50,6 +50,13 @@ with warnings.catch_warnings(record=True) as w:
     r1 = ix.search_exact(Q[0], K); r2 = ix.search_exact(Q[1], K)
 said = [x for x in w if "keeps no floats" in str(x.message)]
 check("rerank=0: search_exact answers and warns once", len(r1) == K and len(r2) == K and len(said) == 1, "%d warnings" % len(said))
+ix2 = kci_vec.KciVec(dim=D, rerank=0); ix2.add_many(np.arange(N, dtype=np.int64), X); ix2.build(); ix2.exact_cells_floats = 1000
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter("always")
+    r1 = ix2.search(Q[0], K); r2 = ix2.search(Q[1], K)
+said = [x for x in w if "keeps no floats" in str(x.message)]
+check("rerank=0, through the graph: search() warns once", len(r1) == K and len(r2) == K and len(said) == 1, "%d warnings" % len(said))
+ix2.close()
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     Xd = X.astype(np.float64); err = 0.0; got = {"search": 0, "search_exact": 0}

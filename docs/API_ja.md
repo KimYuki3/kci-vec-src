@@ -27,13 +27,39 @@ C から使う場合は、`kci_vec.c` の 1 ファイルとヘッダ (`kci_vec.h
 
 ## 1. 文章のまま渡す (TextIndex)
 
-文章を渡すと、中でベクトルに変えて索引を作ります。意味で探す側と、単語で探す側の両方を持ち、結果を合わせて返します。
-モデルを動かすために、追加で次の 2 つが要ります。
+文章を渡すと、中で索引を作ります。意味で探す側と、単語で探す側の両方を持ち、結果を合わせて返します。
+
+単語の側だけなら、追加で入れるものはありません。言葉の一致で探す形になります。英語などの単語は書かれたとおりに照合するので、`robot` では `robots` としか書いていない文章は見つかりません (下の「意味でも探す」なら見つかります)。
+
+```python
+from kci_vec.text import TextIndex
+
+words = TextIndex("ja", mode="sparse", sparse="bm25")   # 言語モデルなし。pip install kci-vec だけで動く
+words.add(["パスワードを忘れたときは、情報システム課の内線1234に連絡してください。", "経費の精算は月末締めです。"])
+print(words.search("パスワードを忘れた", k=1)[0].text)
+```
+
+意味でも探す (言い方が違っても見つける) には、言語モデルを動かすために、追加で次の 2 つが要ります。
 
 ```sh
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install transformers
 ```
+
+### コードを書かずに使う (コマンド)
+
+```sh
+kci-vec add my_index notes/ report.txt       # ファイルやフォルダごと入れる (新しいファイル・変わったファイルは、あとでもう一度)
+kci-vec search my_index "有給は何日もらえる"   # 合うファイルと、当たった部分が出ます
+kci-vec info my_index --files
+kci-vec delete my_index notes/old.txt
+```
+
+- `python -m kci_vec ...` と同じです。索引は 1 つのフォルダで、データはこの機械の外に出ません。
+- 既定では言葉の一致で探します (追加で入れるものはありません)。答えごとに「質問の言葉のうち何 % が出ているか」を添え、一番上でもわずかなときはそう言います。索引を作るときに `add --meaning` を付けると、意味でも探します (torch と transformers が要ります)。
+- UTF-8 か Shift_JIS のテキストファイル、Word (`.docx`)、PowerPoint (`.pptx`)、Excel (`.xlsx`) を読みます。PDF は `pypdf` が入っていれば読みます (`pip install pypdf`)。読めないファイルは飛ばして名前を出します。同じファイルをもう一度入れると、前の中身と入れ替わります。変わっていないファイルは読み直しません (`--again` で読み直します)。フォルダをもう一度入れると、その間に動かした・名前を変えた・捨てたファイルは索引から外れます (`--keep` で残します)。
+- ファイルごとに `path`・`name`・`ext`・`modified` (変えた日、`"2026-12-04"` の形)・`size` が付きます: `--where ext=.md`、`--where "modified>=2026-01-01"` (`=` `!=` `>` `>=` `<` `<=`。並べると全部を満たすものだけ)。条件の全体を JSON で渡すこともできます。上から順に打つ手順は [quickstart_cli_ja.md](quickstart_cli_ja.md) にあります。
+- `--ask-key` で合言葉を聞いて索引を暗号化します (環境変数 `KCI_VEC_KEY` でも渡せます)。`--json` で答えを JSON で出します。
 
 ### 入れて、探す
 
@@ -61,6 +87,27 @@ for hit in ix.search("有給は何日もらえますか", k=2):
 | `dense_rank`、`sparse_rank` | 意味の側・単語の側での順位 (その側で見つからなかったら `None`) |
 | `span` | 長い文章を分けたとき、当たった部分の位置 (始まり, 終わり) |
 
+### 文章に付ける情報 (ジャンル・年・持ち主など) で絞り込む
+
+```python
+from kci_vec.text import TextIndex
+
+lib = TextIndex("ja", mode="sparse", sparse="bm25")
+lib.add(["ロボットが絵を習う話。", "探偵が記憶をなくす話。", "ロボットが宇宙基地を乗っ取る話。"],
+        fields=[{"genre": "SF", "year": 2004, "tags": ["ロボット"]},
+                {"genre": "推理", "year": 2011},
+                {"genre": "SF", "year": 2019, "tags": ["ロボット", "宇宙"]}])
+
+for hit in lib.search("ロボット", k=3, where={"genre": "SF", "year": {"$gte": 2010}}):
+    print(hit.id, hit.text, hit.fields)
+```
+
+- `fields`: 文章 1 つにつき辞書 1 つ (無ければ `None`)。値は文字列・数・`True` / `False`、またはその一覧。
+- `where`: 条件に合う文章だけが答えになります。`{"genre": "SF"}` は「その値である」。比べるときは名前の中に書きます: `$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$in` `$nin` `$contains` `$exists`。`$and`・`$or`・`$not` で条件を組み合わせます。値が一覧のときは、どれか 1 つが合えば合います。
+- どの文章にも無い名前を書くと `ValueError` になります (打ち間違いで「0 件」が黙って返るのを防ぐため)。
+- `lib.set_fields(番号, {...})` で、あとから情報を付け替えられます (作り直しは起きません)。`save` で一緒に保存され、`key` を渡せば暗号化されます。
+- 自分のベクトルを渡す使い方 (`KciVec`) では、`{番号: 情報}` を自分で持ち、`filter=kci_vec.where.ids(情報の辞書, 条件)` を渡します。
+
 ### 足す・消す・保存する
 
 ```python
@@ -73,7 +120,8 @@ print(len(ix2), ix2.search("在宅勤務は何日まで", k=1)[0].text)
 ```
 
 - `key` を渡さないと、文章は `texts.json` にそのまま書かれます。
-- 中身を書き換えるには、`delete` してから `add` します。
+- 中身を書き換えるには、同じ番号で `replace=True` を付けて足します: `ix.add(["新しい文章"], ids=[2], replace=True)`。
+- 番号の代わりに文字列を使えます (ファイル名、文書番号など): `ix.add(texts, ids=["V27N04-02", "notes/a.txt"])`。そのときは、その索引の番号はすべて文字列になります (答えの `hit.id`、`delete`、`set_fields`、`filter=`)。1 つの索引で数と文字列を混ぜることはできません。
 
 ### `TextIndex(lang="ja", mode="hybrid", ...)` の主な引数
 
@@ -83,8 +131,10 @@ print(len(ix2), ix2.search("在宅勤務は何日まで", k=1)[0].text)
 | `mode` | `"hybrid"` (意味と単語の両方、既定)、`"dense"` (意味だけ)、`"sparse"` (単語だけ) |
 | `sparse="bm25"` | 単語の側を、言語モデルではなく文字の並びの数え上げにします。軽く、モデルを 1 つ取ってこなくて済みます |
 | `dense=`、`sparse=` | 組み込みのモデルの代わりに、自分の関数を渡します (`sparse=` に関数を渡すときは `sparse_dim=` も) |
+| `dense="vectors"` | ベクトルを自分で渡します (`add(vectors=)`、`search(vector=)`)。「自分で作ったベクトルを、番号・文章・付帯情報と一緒に入れる」を参照 |
 | `w_dense` | 合わせるときの、意味の側の重み (0〜1)。渡さなければ言語ごとの既定値 |
 | `chunk`、`overlap` | この文字数より長い文章は、部分に分けて索引に入れます。`overlap` は隣の部分と重ねる文字数。`chunk=0` で分けない |
+| `sparse_blocks=True` | 5 万件の文章から、単語の側を塊ごとに探します。データによっては速くなりますが、取りこぼします (6 万件で、300 問のうち 14 問が本当の上位 10 件の文章を落とした)。既定は `False` で、単語の側はどの大きさでも正確です (0.2.28 より前は、5 万件からこちらが既定でした) |
 | `dedup=True` | 同じ文章が何度も出るデータ (定型文、空の欄) で、同じものを 1 度だけ持ちます |
 | `keep_text=False` | 文章そのものを索引に持たせません (番号だけ返します。文章は自分で保管します) |
 | `device` | モデルを動かす場所。渡さなければ CPU |
@@ -94,10 +144,13 @@ print(len(ix2), ix2.search("在宅勤務は何日まで", k=1)[0].text)
 
 | 関数 | |
 |---|---|
-| `add(texts, ids=None, batch=256)` | 文章を足す。付いた番号の一覧を返す |
+| `add(texts, ids=None, batch=256, fields=None, replace=False)` | 文章を足す。付いた番号の一覧を返す。`fields` は上の説明のとおり。`replace=True` で、すでにある番号は新しい文章に差し替え |
+| `set_fields(id, fields)` | 1 件の情報を付け替える |
+| `ids()` | 入っている文章の番号の一覧 |
+| `get(id)` | 番号から 1 件を取り出す: `(文章, 情報)` |
 | `delete(id)` | 1 件消す。あれば `True` |
 | `build()` | 探せる形にする。`search` が最初に自分で呼ぶので、待つ時を自分で選びたいときだけ呼ぶ |
-| `search(query, k=5, filter=None, rerank=None, select=None, ...)` | 上の説明のとおり。`filter` は、探してよい番号の集まりか、番号 → 真偽の関数 |
+| `search(query, k=5, filter=None, where=None, rerank=None, select=None, ...)` | 上の説明のとおり。`filter` は、探してよい番号の集まりか、番号 → 真偽の関数。`where` は付けた情報への条件 |
 | `candidates(query, depth_dense=50, depth_sparse=100, filter=None)` | 両方の側が見つけたものを、合わせずにそのまま返す。自分の並べ直しの道具に渡すため |
 | `tune(questions, answers, k=10)` | 正解の分かっている質問を 50 問ほど渡すと、意味の側の重みを自分の文章に合わせる。`(重み, 表)` を返す |
 | `save(path, key=None)` / `TextIndex.load(path, key=None, ...)` | 上の説明のとおり |
@@ -107,6 +160,73 @@ print(len(ix2), ix2.search("在宅勤務は何日まで", k=1)[0].text)
 `select=` には、`(質問, [文章の一覧]) → 役に立つ文章の位置の一覧` の関数を渡せます。どちらも、渡さなければ使いません。
 
 ---
+
+### LangChain から使う
+
+```py
+from kci_vec.langchain import KciVecStore        # pip install langchain-core が要ります
+
+store = KciVecStore.from_texts(["赤いりんご", "緑のお茶"], embedding,
+                               metadatas=[{"kind": "fruit"}, {"kind": "drink"}])
+store.similarity_search("飲みもの", k=1)                              # [Document(...)]
+store.similarity_search("りんご", k=3, filter={"kind": "fruit"})     # 付けた情報 (metadata) で絞る
+retriever = store.as_retriever(search_kwargs={"k": 4})
+store.similarity_search_by_vector(vector, k=3)                      # 質問を自分のベクトルで渡す
+store.max_marginal_relevance_search("りんご", k=3, fetch_k=20)      # 近い 20 件から、似たものばかりにならない 3 件
+store.add_embeddings([("黒いコーヒー", vector)], ids=["c"])          # 作ってあるベクトルを入れる (embedding を呼ばない)
+store.save_local("my_store", key="合言葉")                            # 文章・情報・番号を暗号化して保存
+store = KciVecStore.load_local("my_store", embedding, key="合言葉")
+```
+
+- `embedding` は LangChain の Embeddings なら何でも使えます。データはこのプロセスの外に出ません。
+- すでにある番号 (id) で足すと、前の文章と入れ替わります。番号は文字列で、渡さなければ自動で付きます。
+- `filter`: dict なら「文章に付ける情報で絞り込む」と同じ条件 (`{"page": {"$gte": 3}}`)。関数なら、その文章の情報を受け取って True / False を返します。
+- 情報の値は、文字列・数・True / False・None か、その一覧です。点はコサイン (向きの近さ) で、大きいほど近い。
+
+### LlamaIndex から使う
+
+```py
+from llama_index.core import VectorStoreIndex, StorageContext
+from kci_vec.llamaindex import KciVecVectorStore     # 要るもの: pip install llama-index-core
+
+store = KciVecVectorStore(key="a passphrase")        # key= が無ければ、そのまま保存
+index = VectorStoreIndex.from_documents(documents, storage_context=StorageContext.from_defaults(vector_store=store),
+                                        embed_model=embed_model)
+index.as_retriever(similarity_top_k=3).retrieve("something to drink")
+store.persist("my_store")                            # フォルダ。文章・付けた情報・番号を暗号化
+store = KciVecVectorStore.from_persist_path("my_store", key="a passphrase")
+index = VectorStoreIndex.from_vector_store(store, embed_model=embed_model)
+```
+
+- ベクトルは LlamaIndex が `embed_model` で作り、この保管先が文章・付けた情報と一緒に持ちます。データはこのプロセスの外に出ません。
+- 絞り込み (`MetadataFilters`): `==` `!=` `>` `>=` `<` `<=` `in` `nin` `any` `all` `contains` `text_match` `is_empty` と、and / or / not。`text_match_insensitive` は断ります。
+- 答えるのは既定の探し方だけです。`"mmr"`・`"hybrid"` などは、名前を挙げて断ります。
+- 付けた情報の値: 文字列、数、True / False、None。`persist` は手元のフォルダに書きます (`fs=` は使いません)。点数は cosine で、大きいほど近い。
+- 確かめたのは llama-index-core 0.14.26 (Linux、Windows) です。
+
+### 自分で作ったベクトルを、番号・文章・付帯情報と一緒に入れる
+
+ベクトルをよそで作るとき (embedding の API、自分のモデル) は、`dense="vectors"` で、文字列の番号・文章・付帯情報と一緒に入れられます。言語モデルは動かず、何も落としてきません。
+
+```python
+import numpy as np
+from kci_vec.text import TextIndex
+
+vecs = np.random.default_rng(0).standard_normal((3, 384)).astype(np.float32)    # ここは自分のベクトルに置き換える
+ix = TextIndex(mode="dense", dense="vectors")
+ix.add(["red apples", "green tea", "black coffee"], ids=["a", "b", "c"], vectors=vecs,
+       fields=[{"kind": "fruit"}, {"kind": "drink"}, {"kind": "drink"}])
+for hit in ix.search(vector=vecs[1], k=2, where={"kind": "drink"}):
+    print(hit.id, round(hit.score, 3), hit.text, hit.fields)
+ix.save("my_vectors", key="a passphrase")
+ix = TextIndex.load("my_vectors", key="a passphrase")
+```
+
+- `add(texts, vectors=...)`: 文章 1 つにベクトル 1 つ。cosine で比べます。`texts` は省けます (`add(vectors=..., ids=...)`)。そのときはベクトルと番号と付帯情報だけの索引になります。
+- `search(vector=...)`: 質問のベクトルを渡します。番号、`fields`、`where=`、`filter=`、`replace=True`、`delete`、暗号化した `save` は、文章のときと同じです。
+- 言葉の一致も合わせる: `TextIndex("ja", dense="vectors", sparse="bm25")` で作り、`search("質問の文", vector=v)`。意味は自分のベクトルで、言葉は書いてあるとおりに探します。
+- ベクトルの側では文章を切り分けません (1 つのベクトルが文章全体を表します)。
+- 細かい設定 (L2 や内積、グラフ、メモリ) が要るときは、下の `KciVec` を使います。そちらの番号は整数だけです。
 
 ## 2. 自分でベクトルを用意する (KciVec)
 
@@ -301,7 +421,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 |---|---|
 | `dim` | ベクトルの長さ |
 | `M`、`efc` | グラフを作るときの設定。1 点あたりのつながりの数と、作るときの探す幅。16 / 200 が無難な既定です |
-| `rerank` | 既定は 200。float のベクトルを持ち、検索のたびに上位 200 件の候補を正確に比べ直す。`build_lists`、`insert`、`compact` に必要。`rerank=0` にすると 1 バイトの行だけを持つ (メモリは 1 次元あたり 5 バイト → 1 バイト、取りこぼしは増える)。0.2.16 までの既定は 0 でした |
+| `rerank` | 既定は 200。float のベクトルを持ち、検索のたびに上位 200 件の候補を正確に比べ直す。`build_lists`、`insert`、`compact` に必要。`rerank=0` にすると 1 バイトの行だけを持つ (メモリは 1 次元あたり 5 バイト → 1 バイト、取りこぼしは増える。答えが行を取りこぼすことがあり、最初の検索が 1 回だけ `RuntimeWarning` で知らせる)。0.2.16 までの既定は 0 でした |
 
 何も指定しない `search` は、取りこぼしをしません (0.2.23 から、索引の大きさに関係なく。0.2.22 までは「件数 × 次元」が 1,000 万以下のときだけでした)。索引が作ってあり、float のベクトルを持っていれば、答えは正確な上位 `k` 件です (`ef`・`nprobe`・`rerank_n` は使われません)。`filter` をつけたときは、通る番号のベクトルの中での正確な上位 `k` 件です。そのぶん時間が掛かり、時間は件数に比例して増えます。8 コアのノート PC で、1,024 次元 20 万件なら 1 問およそ 3 ミリ秒、300 万件ならおよそ 34 ミリ秒でした (グラフは 0.5 ミリ秒と 4.6 ミリ秒で、本当の上位のいくつかを取りこぼします)。速さを選ぶには: `method="graph"` / `"lists"` で索引の探し方になります。`v.exact_cells = 0` で常に索引の探し方、`v.exact_cells = 10_000_000` で 0.2.22 と同じ動きです。「件数 × 次元」が 4,000 万を超える索引では、正確な答えに全コアを使います (`v.exact_threads` で数を決められます)。また、その大きさでは、`ef`・`nprobe`・`rerank_n` を渡したとき、`choose_method()` を呼んだあとは、索引の探し方で答えます。区分け方式や量子化グラフを作っただけでは答え方は変わりません (0.2.27 から。それまでは、`build_lists()` のあとの `search()` がその大きさで区分け方式で探し、行を取りこぼすことがありました) (0.2.24 から、関数で渡した `filter` も正確に答えます。関数は、外せないベクトルについてだけ呼ばれます)。`half_floats()` の索引も、16 ビットの写しで同じように答えます。float を持たない索引 (`rerank=0`) は、「件数 × 次元」が 1,000 万以下なら入っている 1 バイトの行すべてと比べ、それを超えるとグラフで探します。どちらも正確ではありません (`search_exact` は 1 回だけ警告します)。cosine の索引では、すべて 0 の質問を断ります (`ValueError`。向きがないため)。
 
@@ -426,7 +546,7 @@ bm.save("index.bm25.json"); bm = BM25Index.load("index.bm25.json")
 | 目的 | まずこれで | 次に振る値 |
 |---|---|---|
 | 簡単に、小さい索引で | `build()`、`search(ef=100)` | `ef` 50 〜 800 |
-| 速いグラフ、次元の低いデータ (100 次元くらい) | `M=32`、`build()`、`build_qg(1)`、`set_eps(0.1)`、`ef=30` | `eps` 0.05 〜 0.25、`ef` 20 〜 50 |
+| 速いグラフ、次元の低いデータ (100 次元くらい) | `M=32`、`build()`、`build_qg(1)`、`set_eps(0.1)`、`ef=30` | `eps` 0.05 〜 0.25、`ef` 20 〜 50。 L2 の索引 (`metric="l2"`) では `eps` をこの半分から始める (同じ `eps` でも約 2 倍遠くまで探すため)。 |
 | 速いグラフ、文章の埋め込み (384 次元以上) | `M=8`、`build()`、`build_qg(2)`、`set_eps(0.05)`、`ef=150` | `eps` 0 〜 0.1、`ef` 100 〜 400。recall 0.99 なら `M=16` |
 | 区分け方式 | `build_lists()`、`search(nprobe=64, rerank_n=200)` | `nprobe` 8 〜 512、`rerank_n` 50 〜 800 |
 | 区分け方式をもっと速く | `set_probe_gap(0.25)` を足す | `gap` 0.15 〜 0.35 |

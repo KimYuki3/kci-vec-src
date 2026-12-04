@@ -27,13 +27,40 @@ Contents: [1. Plain text](#1-plain-text-textindex) · [2. Your own vectors](#2-y
 
 ## 1. Plain text (TextIndex)
 
-You hand over texts; they are turned into vectors and indexed inside. The index has a side that searches by meaning and a
-side that searches by words, and returns the merged result. To run the models you also need:
+You hand over texts; they are indexed inside. The index has a side that searches by meaning and a
+side that searches by words, and returns the merged result.
+
+The word side alone needs nothing else installed. It searches by the words of the texts. Words are matched as written: `robot` does not find a text that only says `robots`. Searching by meaning as well (below) does.
+
+```python
+from kci_vec.text import TextIndex
+
+words = TextIndex("en", mode="sparse", sparse="bm25")   # no language model: pip install kci-vec is enough
+words.add(["If you forget your password, call the IT desk on extension 1234.", "Expense reports close at month end."])
+print(words.search("forgot my password", k=1)[0].text)
+```
+
+To search by meaning as well (finding texts that are worded differently), running the language model also needs:
 
 ```sh
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install transformers
 ```
+
+### Without writing code (the command line)
+
+```sh
+kci-vec add my_index notes/ report.txt       # put files or whole folders in (again later for new or changed files)
+kci-vec search my_index "paid leave days"    # the best matching files, with the part that matched
+kci-vec info my_index --files
+kci-vec delete my_index notes/old.txt
+```
+
+- The same as `python -m kci_vec ...`. The index is a folder; nothing leaves the machine.
+- Files are found by their words (nothing to download). Each answer shows how much of the question's words it holds; when even the best holds little, the command says so. `add --meaning`, given when the index is made, also searches by meaning (needs torch and transformers).
+- Text files in UTF-8 or Shift_JIS, Word (`.docx`), PowerPoint (`.pptx`) and Excel (`.xlsx`) files are read; PDF files when `pypdf` is installed (`pip install pypdf`). Other files are skipped and named. A file added again replaces its earlier text; a file that has not changed is not read again (`--again` reads it anyway). When a folder is added again, files that were moved, renamed or deleted since leave the index (`--keep` keeps them).
+- Every file carries the fields `path`, `name`, `ext`, `modified` (the day, `"2026-12-04"`) and `size`: `--where ext=.md`, `--where "modified>=2026-01-01"` (`=` `!=` `>` `>=` `<` `<=`; several `--where` must all hold). A whole condition may be given as JSON: `--where '{"ext": {"$in": [".md", ".txt"]}}'`.
+- `--ask-key` asks for a passphrase and encrypts the index (or set the environment variable `KCI_VEC_KEY`). `--json` gives the answers as JSON; `--lang en` cuts long English files better.
 
 ### Put texts in and search
 
@@ -61,6 +88,27 @@ for hit in ix.search("how many days of paid leave do I get?", k=2):
 | `dense_rank`, `sparse_rank` | its rank on the meaning side and on the word side (`None` if that side did not find it) |
 | `span` | for a long text cut into parts: where the matched part is (start, end) |
 
+### Fields beside the texts (genre, year, owner ...)
+
+```python
+from kci_vec.text import TextIndex
+
+lib = TextIndex("en", mode="sparse", sparse="bm25")
+lib.add(["A robot learns to paint.", "A detective loses her memory.", "Robots take over a space station."],
+        fields=[{"genre": "scifi", "year": 2004, "tags": ["robot"]},
+                {"genre": "crime", "year": 2011},
+                {"genre": "scifi", "year": 2019, "tags": ["robot", "space"]}])
+
+for hit in lib.search("robots in space", k=3, where={"genre": "scifi", "year": {"$gte": 2010}}):
+    print(hit.id, hit.text, hit.fields)
+```
+
+- `fields`: one dict per text (or `None`). Values are strings, numbers, `True` / `False`, or a list of those.
+- `where`: only texts whose fields pass are answered. `{"genre": "scifi"}` asks for a value; comparisons go inside the field: `$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$in` `$nin` `$contains` `$exists`. `$and`, `$or`, `$not` combine conditions. A list field matches when one of its items does.
+- A field name that no text has raises `ValueError` (a mistyped name would otherwise answer nothing).
+- `lib.set_fields(id, {...})` changes the fields of a text; nothing is built again. `save` keeps them (encrypted when a key is given).
+- With your own vectors (`KciVec`): keep `{id: fields}` yourself and pass `filter=kci_vec.where.ids(fields_by_id, condition)`.
+
 ### Add, delete, save
 
 ```python
@@ -73,7 +121,8 @@ print(len(ix2), ix2.search("how many days of remote work?", k=1)[0].text)
 ```
 
 - Without `key` the texts are written to `texts.json` as they are.
-- To change a text, `delete` it and `add` the new one.
+- To change a text, add it again under its number with `replace=True`: `ix.add(["the new text"], ids=[2], replace=True)`.
+- The ids may be strings instead of numbers (a file name, a document number): `ix.add(texts, ids=["V27N04-02", "notes/a.txt"])`. Then every id of that index is a string: in the answers (`hit.id`), in `delete`, `set_fields` and `filter=`. One index uses strings or numbers, not both.
 
 ### Main arguments of `TextIndex(lang="ja", mode="hybrid", ...)`
 
@@ -83,8 +132,10 @@ print(len(ix2), ix2.search("how many days of remote work?", k=1)[0].text)
 | `mode` | `"hybrid"` (meaning and words, the default), `"dense"` (meaning only), `"sparse"` (words only) |
 | `sparse="bm25"` | the word side counts character sequences instead of running a language model. Lighter, and one model fewer to fetch |
 | `dense=`, `sparse=` | your own functions instead of the built-in models (with a `sparse=` function also give `sparse_dim=`) |
+| `dense="vectors"` | you hand over the vectors yourself (`add(vectors=)`, `search(vector=)`), see "Your own vectors, with ids, texts and fields" |
 | `w_dense` | the meaning side's weight in the merge (0..1). Default: the preset for the language |
 | `chunk`, `overlap` | texts longer than this many characters are indexed in parts; `overlap` is how many characters neighbouring parts share. `chunk=0`: never cut |
+| `sparse_blocks=True` | from 50,000 texts on, the word side searches by blocks: on some data faster, but it can miss texts (60,000 texts: 14 of 300 questions lost texts of the true top 10). Default `False`: the word side is exact at any size (before 0.2.28 the blocks were the default from 50,000 texts) |
 | `dedup=True` | for data where the same text repeats (boilerplate, empty fields): keep each one once |
 | `keep_text=False` | do not keep the texts in the index (it returns numbers only; you keep the texts) |
 | `device` | where the models run. Default: CPU |
@@ -94,10 +145,13 @@ print(len(ix2), ix2.search("how many days of remote work?", k=1)[0].text)
 
 | Function | |
 |---|---|
-| `add(texts, ids=None, batch=256)` | add texts; returns the numbers given |
+| `add(texts, ids=None, batch=256, fields=None, replace=False)` | add texts; returns the numbers given. `fields`: see above. `replace=True`: a number that is already there gets the new text |
+| `set_fields(id, fields)` | replace the fields of one text |
+| `ids()` | the ids of all texts |
+| `get(id)` | one text by its id: `(text, fields)` |
 | `delete(id)` | remove one; `True` if it was there |
 | `build()` | make the index searchable. `search` calls it by itself the first time; call it yourself only to choose when the waiting happens |
-| `search(query, k=5, filter=None, rerank=None, select=None, ...)` | as above. `filter`: the set of numbers that may be returned, or a function number -> bool |
+| `search(query, k=5, filter=None, where=None, rerank=None, select=None, ...)` | as above. `filter`: the set of numbers that may be returned, or a function number -> bool. `where`: a condition on the fields |
 | `candidates(query, depth_dense=50, depth_sparse=100, filter=None)` | what each side found, unmerged, for a re-ranker of your own |
 | `tune(questions, answers, k=10)` | given about 50 questions whose right answers you know, fits the meaning side's weight to your texts. Returns `(weight, table)` |
 | `save(path, key=None)` / `TextIndex.load(path, key=None, ...)` | as above |
@@ -107,6 +161,74 @@ print(len(ix2), ix2.search("how many days of remote work?", k=1)[0].text)
 `search(select=...)` takes a function `(question, [texts]) -> the positions of the useful texts`. Neither is used unless given.
 
 ---
+
+### From LangChain
+
+```py
+from kci_vec.langchain import KciVecStore        # needs: pip install langchain-core
+
+store = KciVecStore.from_texts(["red apples", "green tea"], embedding,
+                               metadatas=[{"kind": "fruit"}, {"kind": "drink"}])
+store.similarity_search("something to drink", k=1)                  # [Document(...)]
+store.similarity_search("apples", k=3, filter={"kind": "fruit"})    # a condition on the metadata
+retriever = store.as_retriever(search_kwargs={"k": 4})
+store.similarity_search_by_vector(vector, k=3)                      # the question as a vector of your own
+store.max_marginal_relevance_search("apples", k=3, fetch_k=20)      # 3 of the 20 nearest that are not all alike
+store.add_embeddings([("black coffee", vector)], ids=["c"])         # a vector you already have (the embedding is not called)
+store.save_local("my_store", key="a passphrase")                    # texts, metadata and ids are encrypted
+store = KciVecStore.load_local("my_store", embedding, key="a passphrase")
+```
+
+- `embedding`: any LangChain Embeddings object. Everything stays in this process.
+- A text added under an id that is already there replaces the old one. Ids are strings; one is made when none is given.
+- `filter`: a dict is a condition as in "Fields beside the texts" (`{"page": {"$gte": 3}}`); a function gets the metadata of a text and answers True / False.
+- Metadata values: strings, numbers, True / False, None, or a list of those. Scores are cosines: larger = nearer.
+- `max_marginal_relevance_search` (also `as_retriever(search_type="mmr")`) gives the `fetch_k` nearest texts to your embedding once more for every question, to compare them with each other.
+
+### From LlamaIndex
+
+```py
+from llama_index.core import VectorStoreIndex, StorageContext
+from kci_vec.llamaindex import KciVecVectorStore     # needs: pip install llama-index-core
+
+store = KciVecVectorStore(key="a passphrase")        # without key=: saved as it is
+index = VectorStoreIndex.from_documents(documents, storage_context=StorageContext.from_defaults(vector_store=store),
+                                        embed_model=embed_model)
+index.as_retriever(similarity_top_k=3).retrieve("something to drink")
+store.persist("my_store")                            # a folder; texts, metadata and ids are encrypted
+store = KciVecVectorStore.from_persist_path("my_store", key="a passphrase")
+index = VectorStoreIndex.from_vector_store(store, embed_model=embed_model)
+```
+
+- LlamaIndex makes the vectors with your `embed_model`; the store keeps them with the texts and the metadata. Everything stays in this process.
+- Filters (`MetadataFilters`): `==` `!=` `>` `>=` `<` `<=` `in` `nin` `any` `all` `contains` `text_match` `is_empty`, joined by and / or / not. `text_match_insensitive` is refused.
+- Only the default query mode is answered; `"mmr"`, `"hybrid"` and the others are refused by name.
+- Metadata values: strings, numbers, True / False, None. `persist` writes a local folder (not through `fs=`). Scores are cosines: larger = nearer.
+- Tried with llama-index-core 0.14.26 (Linux, Windows).
+
+### Your own vectors, with ids, texts and fields
+
+When the embeddings come from elsewhere (an embedding API, a model of your own), `dense="vectors"` keeps them together with string ids, the texts and the fields. No model runs and nothing is downloaded.
+
+```python
+import numpy as np
+from kci_vec.text import TextIndex
+
+vecs = np.random.default_rng(0).standard_normal((3, 384)).astype(np.float32)    # stand-ins for your embeddings
+ix = TextIndex(mode="dense", dense="vectors")
+ix.add(["red apples", "green tea", "black coffee"], ids=["a", "b", "c"], vectors=vecs,
+       fields=[{"kind": "fruit"}, {"kind": "drink"}, {"kind": "drink"}])
+for hit in ix.search(vector=vecs[1], k=2, where={"kind": "drink"}):
+    print(hit.id, round(hit.score, 3), hit.text, hit.fields)
+ix.save("my_vectors", key="a passphrase")
+ix = TextIndex.load("my_vectors", key="a passphrase")
+```
+
+- `add(texts, vectors=...)`: one vector per text, compared by cosine. `texts` may be left out (`add(vectors=..., ids=...)`): then the index holds vectors, ids and fields.
+- `search(vector=...)`: the question's vector. Ids, `fields`, `where=`, `filter=`, `replace=True`, `delete` and the encrypted `save` work as for texts.
+- With the words too: `TextIndex("en", dense="vectors", sparse="bm25")` and `search("the question", vector=v)`. Your vectors answer for the meaning, the words are matched as written.
+- A text is not cut into parts on the vector side: its one vector stands for all of it.
+- For the fine settings (L2 or inner product, the graph, memory) use `KciVec` below; it takes whole-number ids only.
 
 ## 2. Your own vectors (KciVec)
 
@@ -301,7 +423,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # scores are inner products, la
 |---|---|
 | `dim` | the length of the vectors |
 | `M`, `efc` | graph build settings: links per point and the search width while building. 16 / 200 is a safe default |
-| `rerank` | 200 by default: the float vectors are kept and every search scores its best 200 candidates exactly. Needed for `build_lists`, `insert`, `compact`. `rerank=0` keeps the one-byte rows only (5 bytes a dimension → 1, and a lower recall). Up to 0.2.16 the default was 0 |
+| `rerank` | 200 by default: the float vectors are kept and every search scores its best 200 candidates exactly. Needed for `build_lists`, `insert`, `compact`. `rerank=0` keeps the one-byte rows only (5 bytes a dimension → 1, and a lower recall: its answers can miss rows, and the first search says so once with a `RuntimeWarning`). Up to 0.2.16 the default was 0 |
 
 A `search` with nothing else given misses no row (since 0.2.23, at any size; up to 0.2.22 only while count × dim was at most 10,000,000). When the index is built and holds the float vectors, the answer is the exact top `k` (`ef`, `nprobe` and `rerank_n` are not used). With a `filter` it is the exact top `k` among the vectors whose numbers pass. This costs time, and the time grows with the number of vectors: on an 8-core laptop, 200,000 vectors of 1,024 dimensions took about 3 ms a query and 3,000,000 took about 34 ms, where the graph took 0.5 and 4.6 ms and missed a few of the true nearest. To choose speed instead: `method="graph"` / `"lists"` gives the index's own search; `v.exact_cells = 0` gives it always; `v.exact_cells = 10_000_000` is the behaviour of 0.2.22. On an index of more than 40,000,000 numbers (count × dim) all cores are used for the exact answer (`v.exact_threads` sets the number), and the index's own search answers when you pass `ef`, `nprobe` or `rerank_n`, or after `choose_method()`; building lists or a quantized graph alone does not change the answer (since 0.2.27; before, `build_lists()` then `search()` went through the lists on such an index and could miss rows) (since 0.2.24 a `filter` that is a function is answered exactly too; it is called only for the vectors that cannot be ruled out). An index made with `half_floats()` is answered the same way on its 16-bit copies. An index without the floats (`rerank=0`) compares the query with every stored one-byte row while count × dim is at most 10,000,000, and goes through the graph above that; neither is exact (`search_exact` warns once). On a cosine index a query of all zeros is refused (`ValueError`): it has no direction.
 
@@ -426,7 +548,7 @@ Prepare a few hundred of your own queries, compare with the answers of `search_e
 | Goal | Start with | Then vary |
 |---|---|---|
 | Simple, small index | `build()`, `search(ef=100)` | `ef` 50 .. 800 |
-| Fast graph, low dimensions (about 100) | `M=32`, `build()`, `build_qg(1)`, `set_eps(0.1)`, `ef=30` | `eps` 0.05 .. 0.25, `ef` 20 .. 50 |
+| Fast graph, low dimensions (about 100) | `M=32`, `build()`, `build_qg(1)`, `set_eps(0.1)`, `ef=30` | `eps` 0.05 .. 0.25, `ef` 20 .. 50. On an L2 index (`metric="l2"`) start `eps` at half these values: the same `eps` searches about twice as far there. |
 | Fast graph, text embeddings (384 dimensions and up) | `M=8`, `build()`, `build_qg(2)`, `set_eps(0.05)`, `ef=150` | `eps` 0 .. 0.1, `ef` 100 .. 400. For recall 0.99: `M=16` |
 | Partitioned lists | `build_lists()`, `search(nprobe=64, rerank_n=200)` | `nprobe` 8 .. 512, `rerank_n` 50 .. 800 |
 | Faster lists | add `set_probe_gap(0.25)` | `gap` 0.15 .. 0.35 |

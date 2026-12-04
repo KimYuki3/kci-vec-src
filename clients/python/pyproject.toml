@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kci-vec"
-version = "0.2.27"
+version = "0.2.28"
 description = "Embedded vector search — in-process, int8, optional AES-256 encryption at rest, no server"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -15,6 +15,12 @@ dependencies = ["numpy>=1.20"]
 
 [project.optional-dependencies]
 rag = ["sentence-transformers>=2.2"]
+langchain = ["langchain-core>=0.3"]
+llamaindex = ["llama-index-core"]
+pdf = ["pypdf"]
+
+[project.scripts]
+kci-vec = "kci_vec.__main__:main"
 
 [tool.setuptools]
 packages = ["kci_vec"]

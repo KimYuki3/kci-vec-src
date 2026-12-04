@@ -40,15 +40,19 @@ Licences of the built-in models (as their model pages on the Hugging Face hub st
 rely on it): "ja": cl-nagoya/ruri-v3-30m Apache-2.0, hotchpotch/japanese-splade-v2 MIT.
 "en": intfloat/multilingual-e5-small MIT, opensearch-project/opensearch-neural-sparse-encoding-v2-distill
 Apache-2.0."""
-import io, json, math, os, re, sys, time, unicodedata, zlib
+import io, json, math, os, re, sys, threading, time, unicodedata, zlib
 from collections import namedtuple, Counter
 import numpy as np
 
 from . import KciVec, _k1, _filter_ids, _id1
 from .sparse import KciSparse, seal, unseal
 from .hybrid import mix, choose_weight, tokenize
+from . import where as _wh
 
-Hit = namedtuple("Hit", "id score text dense_rank sparse_rank span")
+class Hit(namedtuple("Hit", "id score text dense_rank sparse_rank span")):
+    """One answer of TextIndex.search. hit.fields: the fields given for the text with add(fields=) or set_fields()
+    ({} when none)."""
+    fields = None
 Cand = namedtuple("Cand", "id text span dense_rank dense_score sparse_rank sparse_score")
 # the words of a question that count for the phrase match: runs of kanji, of katakana, or of Latin letters / digits, 2 or longer
 _TERMS = re.compile("[\u4e00-\u9fff\u3005]{2,}|[\u30a1-\u30fa\u30fc]{2,}|[0-9A-Za-z][0-9A-Za-z_.\\-]+")
@@ -60,7 +64,7 @@ PRESETS = {
     "en": dict(dense="intfloat/multilingual-e5-small", q_prefix="query: ", d_prefix="passage: ",
                sparse="opensearch-project/opensearch-neural-sparse-encoding-v2-distill", zero_special=True, w_dense=0.4, chunk=1000, dense_chunk=2000),
 }
-BLOCKS_FROM = 50000        # from this many texts on the sparse side uses the approximate (block) search
+BLOCKS_FROM = 50000        # with sparse_blocks=True: from this many texts the sparse side uses the approximate (block) search
 
 
 _ENDS = "\u3002\uff01\uff1f!?\n"          # a part may end after these (Japanese full stop, ! ?, a line break)
@@ -161,6 +165,26 @@ class CharBM25:
         self.k1, self.b = float(z["kb"][0]), float(z["kb"][1])
 
 
+class Vectors:
+    """dense="vectors": the dense side holds vectors you made yourself (an embedding API, a model of your own); no
+    model runs here. add(texts, vectors=) takes one vector per text, search(question, vector=) the question's
+    vector."""
+    name = "vectors"
+
+    def __init__(self): self._t = threading.local()         # the vectors of the call that is running, per thread
+
+    def __call__(self, texts, is_query):
+        t = self._t
+        if is_query:
+            q = getattr(t, "q", None)
+            if q is None: raise ValueError("this index holds vectors of your own: give vector= (the question's vector)")
+            return q[None, :]
+        rows = getattr(t, "rows", None)
+        if rows is None: raise ValueError("this index holds vectors of your own: give vectors= (one per text)")
+        at = t.at; t.at = at + len(texts)
+        return rows[at:at + len(texts)]
+
+
 def _batches(texts, batch):
     order = sorted(range(len(texts)), key=lambda i: -len(texts[i]))     # similar lengths share a batch
     for b in range(0, len(order), batch):
@@ -231,11 +255,12 @@ class TextIndex:
     of your sparse function's vocabulary. w_dense: the dense side's weight in the merge, 0..1 (the sparse side gets
     the rest); None = the preset's. tune() picks it from questions whose answers you know. chunk: texts longer
     than this many characters are cut into parts (split_text; None = the preset's, 0 = never), overlap: how many
-    characters two neighbouring parts may share (None = chunk // 8)."""
+    characters two neighbouring parts may share (None = chunk // 8). sparse_blocks: True = from 50,000 texts the word
+    side searches by blocks, which can miss texts (False, the default: the word side is exact at any size)."""
 
     def __init__(self, lang="ja", mode="hybrid", dense=None, sparse=None, sparse_dim=None, w_dense=None, keep_text=True, verbose=True,
                  chunk=None, overlap=None, dense_chunk=None, dedup=False, device=None, phrase=False, phrase_depth=1000,
-                 phrase_stop=None, phrase_common=None):
+                 phrase_stop=None, phrase_common=None, sparse_blocks=False):
         if mode not in ("hybrid", "dense", "sparse"):
             raise ValueError("mode must be 'hybrid', 'dense' or 'sparse'")
         # dedup=True: texts that repeat (boilerplate, empty fields) are kept once on the dense side (kci_vec_set_dedup).
@@ -243,7 +268,11 @@ class TextIndex:
         if isinstance(sparse, str):
             if sparse != "bm25": raise ValueError("sparse= as a word can only be 'bm25'")
             sparse = CharBM25()
+        if isinstance(dense, str):
+            if dense != "vectors": raise ValueError("dense= as a word can only be 'vectors'")
+            dense = Vectors()
         self.dedup, self.device = bool(dedup), device
+        self.sparse_blocks = bool(sparse_blocks)
         # in which the question's own words stand as written come first (_phrase_order). Needs the texts (keep_text).
         self.phrase, self.phrase_depth = bool(phrase), int(phrase_depth)
         # phrase_common = a share 0..1: a word whose character pairs all occur in more than this share of the texts is
@@ -267,6 +296,9 @@ class TextIndex:
         self._side = {}; self._nside = {"d": 0, "s": 0}              # row -> "b" both sides, "d" dense only, "s" sparse only; rows per side
         self.vec = None; self.sps = None
         self.texts = {}; self._ids = set(); self._next = 0
+        self._name = {}; self._num = {}                          # number -> string id, string id -> number
+        self.fields = {}; self._fcount = Counter()
+        self._post = {}; self._wcache = {}; self._sorted = {}     # _sorted: field -> its values in order, for ranges
         self._rows = {}; self._doc_rows = {}; self._row_next = 0        # row -> (text id, start, end); text id -> rows
         self._built = False; self._blocks = False; self._added_since = 0
 
@@ -292,49 +324,118 @@ class TextIndex:
     def __len__(self): return len(self._ids)
 
     # ---- adding
-    def add(self, texts, ids=None, batch=256):
-        """Add texts (a list of strings, or one string). ids: your own whole numbers (>= 0), one per text; without
-        them the texts are numbered 0, 1, 2, ... in the order they come. Returns the ids. Can be called again at any
-        time, also after searching. An id that is already in the index is refused (delete it first)."""
+    def add(self, texts=None, ids=None, batch=256, fields=None, replace=False, vectors=None):
+        """Add texts (a list of strings, or one string). ids: your own whole numbers (>= 0), one per text; without them
+        the texts are numbered 0, 1, 2, ... in the order they come. Returns the ids. Can be called again at any time,
+        also after searching. An id that is already in the index is refused (delete it first, or pass replace=True).
+        ids may also be strings: ids=["V27N04-02", "notes/a.txt"]. Then every id of this index is a string, in add(),
+        delete(), filter= and in the answers alike.
+        fields: one dict per text (None for a text without), what you know about the text besides its words:
+        {"genre": "scifi", "year": 2004, "tags": ["a", "b"]}. Values: strings, numbers, True / False, or a list of
+        those. search(where=) asks by them, a hit carries them as hit.fields, set_fields() changes them.
+        replace: True = an id that is already in the index is replaced by the new text (and its new fields; the old
+        fields go with the old text).
+        vectors: for an index made with dense="vectors", one vector per text, [len(texts), dim], compared by cosine.
+        A text is not cut into parts on that side (its vector stands for all of it). texts may be left out: then
+        the index holds vectors, ids and fields only."""
+        own = isinstance(self._dense_fn, Vectors) and self.mode != "sparse"
+        if vectors is not None:
+            if not own: raise ValueError("add: vectors= is for an index made with dense='vectors'")
+            vectors = np.ascontiguousarray(vectors, dtype=np.float32)
+            if vectors.ndim == 1 and (isinstance(texts, str) or (texts is None and self.vec is not None and vectors.size == self.vec.dim)): vectors = vectors[None, :]
+            if vectors.ndim != 2 or vectors.shape[1] == 0: raise ValueError("add: vectors must be a table, one row per text")
+            if not np.isfinite(vectors).all(): raise ValueError("add: a vector holds NaN or an infinite number")
+            if self.vec is not None and vectors.shape[1] != self.vec.dim: raise ValueError(f"add: the vectors have {vectors.shape[1]} numbers, those in the index {self.vec.dim}")
+            if texts is None: texts = [""] * len(vectors)
+        elif own:
+            raise ValueError("add: this index holds vectors of your own: give vectors= (one per text)")
+        if texts is None: raise TypeError("add: give the texts")
         if isinstance(texts, str): texts = [texts]
         texts = list(texts)
+        if vectors is not None and len(vectors) != len(texts): raise ValueError("add: one vector per text")
         if any(not isinstance(t, str) for t in texts):
             raise TypeError("add: every text must be a string")
-        if ids is None:
+        names = None
+        if ids is not None and not isinstance(ids, str):
+            ids = list(ids)
+            if any(isinstance(i, str) for i in ids): names = ids
+        if names is not None:
+            if not all(isinstance(i, str) and i for i in names): raise ValueError("add: ids must be all strings (not empty) or all whole numbers")
+            if self._ids and not self._name: raise ValueError("add: this index numbers its texts; its ids must be whole numbers, not strings")
+            if len(names) != len(texts): raise ValueError("add: one id per text")
+            if len(set(names)) != len(names): raise ValueError("add: the same id is given twice")
+            ids, nxt = [], self._next
+            for nm in names:
+                d = self._num.get(nm)
+                if d is None: d = nxt; nxt += 1
+                ids.append(d)
+        elif self._name:
+            raise ValueError("add: the ids of this index are strings; give ids=[...] with one string per text")
+        elif ids is None:
             ids = list(range(self._next, self._next + len(texts)))
         else:
+            if isinstance(ids, str): raise ValueError("add: ids must be a list with one id per text")
             ids = [_id1(i, "TextIndex add") for i in ids]
             if len(ids) != len(texts): raise ValueError("add: one id per text")
             if any(i < 0 for i in ids) or len(set(ids)) != len(ids): raise ValueError("add: ids must be distinct whole numbers >= 0")
+        if fields is not None:
+            fields = [fields] if isinstance(fields, dict) else list(fields)
+            if len(fields) != len(texts): raise ValueError("add: one dict of fields per text (None for a text without)")
+            for j, rec in enumerate(fields):
+                if rec is not None: _wh.check_fields(rec, f"add (text {j})")
         clash = [i for i in ids if i in self._ids]
+        swap = clash if replace else []
+        if replace: clash = []
         if clash:
-            raise ValueError(f"add: id {clash[0]} is already in the index" + (f" (and {len(clash) - 1} more)" if len(clash) > 1 else ""))
+            raise ValueError(f"add: id {self._name.get(clash[0], clash[0])!r} is already in the index" + (f" (and {len(clash) - 1} more)" if len(clash) > 1 else "") + "; add(..., replace=True) replaces it")
         flat = []                                               # (row, text id, start, end, the part, side)
         two = self.mode == "hybrid" and self.dense_chunk != self.chunk
         for d, tx in zip(ids, texts):
-            sp = split_text(tx, self.dense_chunk if self.mode == "dense" else self.chunk, self.overlap)
-            dn = split_text(tx, self.dense_chunk, self.overlap) if two else sp
+            if own:                                             # one vector stands for the whole text
+                dn = [(0, len(tx))]; sp = dn if self.mode == "dense" else split_text(tx, self.chunk, self.overlap)
+            else:
+                sp = split_text(tx, self.dense_chunk if self.mode == "dense" else self.chunk, self.overlap)
+                dn = split_text(tx, self.dense_chunk, self.overlap) if two else sp
             parts = [(a, e, "b") for a, e in sp] if dn == sp else [(a, e, "d") for a, e in dn] + [(a, e, "s") for a, e in sp]
             for a, e, side in parts:
                 flat.append((self._row_next + len(flat), d, a, e, tx if (a, e) == (0, len(tx)) else tx[a:e], side))
         whole = dict(zip(ids, texts)); t0 = time.time()
-        for b in range(0, len(flat), batch):
-            fb = flat[b:b + batch]
+        fwhole = dict(zip(ids, fields)) if fields is not None else {}
+        named = dict(zip(ids, names)) if names is not None else {}
+        if ids: self._next = max(self._next, max(ids) + 1)
+        if flat: self._row_next = max(self._row_next, flat[-1][0] + 1)
+        def read(fb):                                           # the models read one batch; nothing in the index changes here
             fd = [f for f in fb if f[5] != "s"] if self.mode != "sparse" else []
             fs = [f for f in fb if f[5] != "d"] if self.mode != "dense" else []
+            dv = rows = None
             if fd:
-                tb = [f[4] for f in fd]; ib = [f[0] for f in fd]
-                dv = np.ascontiguousarray(self._dense()(tb, False), dtype=np.float32)
-                if dv.ndim != 2 or len(dv) != len(tb): raise ValueError("the dense function must return one row per text")
+                dv = np.ascontiguousarray(self._dense()([f[4] for f in fd], False), dtype=np.float32)
+                if dv.ndim != 2 or len(dv) != len(fd): raise ValueError("the dense function must return one row per text")
+            if fs:
+                rows = self._sparse()([f[4] for f in fs], False)
+                if len(rows) != len(fs): raise ValueError("the sparse function must return one (indices, values) per text")
+            return fd, dv, fs, rows
+        ahead = None
+        if own:
+            t = self._dense_fn._t; t.rows, t.at = vectors, 0
+            try: ahead = [read(flat[b:b + batch]) for b in range(0, len(flat), batch)]
+            finally: t.rows = None
+            for i in swap: self._delete(i)
+        elif swap:
+            ahead = [read(flat[b:b + batch]) for b in range(0, len(flat), batch)]
+            for i in swap: self._delete(i)
+        for bn, b in enumerate(range(0, len(flat), batch)):
+            fb = flat[b:b + batch]
+            fd, dv, fs, rows = ahead[bn] if ahead is not None else read(fb)
+            if fd:
+                ib = [f[0] for f in fd]
                 if self.vec is None: self.vec = KciVec(dv.shape[1], M=16, efc=200, rerank=200, dedup=self.dedup)
                 if self._built:
                     for i, v in zip(ib, dv): self.vec.insert(i, v)
                 else:
                     self.vec.add_many(ib, dv)
             if fs:
-                tb = [f[4] for f in fs]; ib = [f[0] for f in fs]
-                rows = self._sparse()(tb, False)
-                if len(rows) != len(tb): raise ValueError("the sparse function must return one (indices, values) per text")
+                ib = [f[0] for f in fs]
                 if self.sps is None: self.sps = KciSparse(self._sparse_dim)
                 for i, (ix, val) in zip(ib, rows):
                     if len(ix) == 0: continue                       # nothing to match on: the dense side still has it
@@ -346,17 +447,147 @@ class TextIndex:
                 if side != "d": self._nside["s"] += 1
                 if d not in self._ids:
                     self._ids.add(d)
+                    if named: self._name[d] = named[d]; self._num[named[d]] = d
                     if self.keep_text: self.texts[d] = whole[d]
+                    if fwhole.get(d): self._put_fields(d, fwhole[d])
             if len(flat) > batch:
                 done = b + len(fb); el = time.time() - t0
                 self._say(f"  added {done} / {len(flat)}" + (" parts" if len(flat) > len(texts) else "") + f"  ({el:.0f} s, about {(len(flat) - done) * el / done:.0f} s to go)")
         if ids: self._next = max(self._next, max(ids) + 1)
+        self._wcache.clear()
         self._added_since += len(ids)
-        return ids
+        return names if names is not None else ids
+
+    # ---- ids as the caller writes them (strings, when the index uses them) and the numbers inside
+    def _inner(self, id, what):
+        """a caller's id -> the number inside, None for a string id nobody has"""
+        if self._name or (isinstance(id, str) and not self._ids):
+            if not isinstance(id, str): raise ValueError(f"{what}: the ids of this index are strings, not {id!r}")
+            return self._num.get(id)
+        return _id1(id, what)
+
+    def _inner_filter(self, filter):
+        if filter is None or not self._name: return filter
+        name = self._name
+        if callable(filter): return lambda d: filter(name[d])
+        if isinstance(filter, str): raise ValueError("TextIndex filter: give a list of ids (or a function), not one string")
+        out = []
+        for x in filter:
+            if not isinstance(x, str): raise ValueError(f"TextIndex filter: the ids of this index are strings, not {x!r}")
+            if x in self._num: out.append(self._num[x])
+        return out
+
+    def ids(self):
+        """The ids of all texts, as you gave them."""
+        return [self._name[d] for d in sorted(self._ids)] if self._name else sorted(self._ids)
+
+    def get(self, id):
+        """One text by its id: (text, fields). text is None when the index does not keep texts (keep_text=False); fields
+        is {} when it has none. KeyError when no text has the id."""
+        d = self._inner(id, "TextIndex get")
+        if d is None or d not in self._ids: raise KeyError(f"get: no text has the id {id!r}")
+        return self.texts.get(d), dict(self.fields.get(d, {}))
+
+    def _put_fields(self, d, rec):
+        self._wcache.clear(); self._sorted.clear()
+        old = self.fields.pop(d, None)
+        if old:
+            self._fcount.subtract(old.keys())
+            for f, x in old.items():
+                for y in (x if isinstance(x, (list, tuple)) else (x,)):
+                    if y is not None:
+                        ps = self._post.get(_wh.value_key(f, y))
+                        if ps is not None:
+                            ps.discard(d)
+                            if not ps: del self._post[_wh.value_key(f, y)]
+        if rec:
+            self.fields[d] = dict(rec); self._fcount.update(rec.keys())
+            for f, x in rec.items():
+                for y in (x if isinstance(x, (list, tuple)) else (x,)):
+                    if y is not None: self._post.setdefault(_wh.value_key(f, y), set()).add(d)
+
+    def set_fields(self, id, fields):
+        """Replace the fields of one text (None or {} takes them away). The text itself is not touched and nothing is
+        built again."""
+        shown = id; id = self._inner(id, "TextIndex set_fields")
+        if id is None or id not in self._ids: raise KeyError(f"set_fields: no text has the id {shown!r}")
+        if fields: _wh.check_fields(fields, "set_fields")
+        self._put_fields(id, fields)
+
+    def _in_range(self, f, b):
+        """the ids whose field f lies within the bounds b, from the field's values kept in order; None when the field
+        holds lists or values of more than one kind (then every record is read)"""
+        ent = self._sorted.get(f)
+        if ent is None:
+            ds = []; xs = []; kind = None
+            for d, rec in self.fields.items():
+                x = rec.get(f)
+                if x is None: continue
+                k = _wh._kind(x)
+                if k not in ("n", "s") or (kind is not None and k != kind): ent = False; break
+                kind = k; ds.append(d); xs.append(x)
+            if ent is None:
+                try:
+                    if kind == "n" and any(isinstance(x, int) and not -(1 << 53) <= x <= (1 << 53) for x in xs): raise OverflowError   # a float would round them
+                    va = np.array(xs, dtype=np.float64 if kind == "n" else str) if xs else np.zeros(0)
+                    o = np.argsort(va, kind="stable"); ent = (kind, va[o], np.array(ds, dtype=np.uint64)[o])
+                except (OverflowError, ValueError, TypeError):
+                    ent = False                                 # whole numbers too large for a float: read every record
+            self._sorted[f] = ent
+        if ent is False: return None
+        kind, va, da = ent
+        if _wh._kind(next(iter(b.values()))) != kind or not len(va): return np.zeros(0, dtype=np.uint64)
+        lo, hi = 0, len(va)
+        for op, x in b.items():
+            if kind == "n":
+                if isinstance(x, int) and not -(1 << 53) <= x <= (1 << 53): return None
+                x = float(x)
+                if x != x: return np.zeros(0, dtype=np.uint64)
+            if op == "$gt": lo = max(lo, int(np.searchsorted(va, x, side="right")))
+            elif op == "$gte": lo = max(lo, int(np.searchsorted(va, x, side="left")))
+            elif op == "$lt": hi = min(hi, int(np.searchsorted(va, x, side="left")))
+            else: hi = min(hi, int(np.searchsorted(va, x, side="right")))
+        return da[lo:hi] if lo < hi else np.zeros(0, dtype=np.uint64)
+
+    def _where(self, filter, where):
+        """where (a condition on the fields, see kci_vec.where) and filter together -> the ids that pass both"""
+        ok = _wh._compile(where, names := set())
+        _wh.unknown(names, {f for f, c in self._fcount.items() if c > 0})
+        try: ck = json.dumps(where, sort_keys=True)
+        except (TypeError, ValueError): ck = None                  # a set in $in, mixed keys: not remembered
+        keep = self._wcache.get(ck) if ck is not None else None
+        if keep is None:
+            cands = None
+            for f, vals in _wh.eq_terms(where):                    # the fields pinned to a value: only who has it is read
+                got = set()
+                for x in vals: got.update(self._post.get(_wh.value_key(f, x), ()))
+                cands = got if cands is None else cands & got
+            for f, b in (_wh.range_terms(where) if cands is None or len(cands) > 4096 else ()):   # bounded fields: only who lies within
+                got = self._in_range(f, b)
+                if got is not None:
+                    got = set(got.tolist()); cands = got if cands is None else cands & got
+            if cands is not None:
+                keep = [d for d in cands if ok(self.fields[d])]
+            else:
+                keep = [d for d, rec in self.fields.items() if ok(rec)]
+                if len(self.fields) < len(self._ids) and ok({}): keep += [d for d in self._ids if d not in self.fields]
+            if ck is not None:
+                if len(self._wcache) >= 64: self._wcache.clear()
+                self._wcache[ck] = keep
+        if filter is not None:
+            if callable(filter): keep = [d for d in keep if filter(d)]
+            else:
+                allowed = set(_filter_ids(filter, "TextIndex filter").tolist()); keep = [d for d in keep if d in allowed]
+        return np.array(keep, dtype=np.uint64)
 
     def delete(self, id):
         """Remove one text. Returns True when it was there."""
-        id = int(id)
+        if self._name or isinstance(id, str):
+            id = self._inner(id, "TextIndex delete")
+            return False if id is None else self._delete(id)
+        return self._delete(_id1(id, "TextIndex delete"))
+
+    def _delete(self, id):
         if id not in self._ids: return False
         if not self._built: self.build()
         for r in self._doc_rows.pop(id, []):
@@ -368,7 +599,9 @@ class TextIndex:
                 self.sps.delete(r)                              # False for a part that had no words to index: nothing to remove
                 self._nside["s"] -= 1
             self._rows.pop(r, None)
-        self._ids.discard(id); self.texts.pop(id, None)
+        self._ids.discard(id); self.texts.pop(id, None); self._put_fields(id, None)
+        nm = self._name.pop(id, None)
+        if nm is not None: self._num.pop(nm, None)
         return True
 
     def build(self):
@@ -378,7 +611,7 @@ class TextIndex:
         if self.vec is not None: self.vec.build()
         if self.sps is not None:
             self.sps.build()
-            if len(self._ids) >= BLOCKS_FROM:
+            if self.sparse_blocks and len(self._ids) >= BLOCKS_FROM:
                 self.sps.build_blocks(); self.sps.build_neighbours(20); self._blocks = True
         self._built = True; self._added_since = 0
 
@@ -393,6 +626,7 @@ class TextIndex:
         """a list of parts, best first -> (the list of texts, each once at its best part; text id -> that part)"""
         out, part = [], {}
         for r, s in lst:
+            if r not in self._rows: continue
             d = self._rows[r][0]
             if d not in part:
                 part[d] = r
@@ -417,7 +651,7 @@ class TextIndex:
             use_phrase = self.phrase and self.keep_text and bool(self.texts)
             if use_phrase: gets = max(gets, self.phrase_depth)
             if len(ix) == 0: sl = []
-            elif self._blocks: sl = self.sps.search_blocks(ix, val, k=gets, query_terms=8, heap_factor=1.15, neighbours=20, filter=filter)
+            elif self._blocks and self.sparse_blocks: sl = self.sps.search_blocks(ix, val, k=gets, query_terms=8, heap_factor=1.15, neighbours=20, filter=filter)
             else: sl = self.sps.search(ix, val, k=gets, filter=filter)
             if use_phrase and sl: sl = self._phrase_order(query, sl)
             sl, sp = self._texts_of(sl, depth)
@@ -447,7 +681,20 @@ class TextIndex:
         scored.sort(key=lambda x: -x[0])
         return [(r, s) for s, r in scored]
 
-    def candidates(self, query, depth_dense=50, depth_sparse=100, filter=None):
+    def _qset(self, vector, what):
+        """the question's vector of this call, for an index of your own vectors (None otherwise): -> the Vectors to clear"""
+        fn = self._dense_fn; own = isinstance(fn, Vectors) and self.mode != "sparse"
+        if vector is None:
+            if own: raise ValueError(f"{what}: this index holds vectors of your own: give vector= (the question's vector)")
+            return None
+        if not own: raise ValueError(f"{what}: vector= is for an index made with dense='vectors'")
+        v = np.ascontiguousarray(vector, dtype=np.float32).reshape(-1)
+        if not np.isfinite(v).all(): raise ValueError(f"{what}: the vector holds NaN or an infinite number")
+        if self.vec is not None and v.size != self.vec.dim: raise ValueError(f"{what}: the vector has {v.size} numbers, those in the index {self.vec.dim}")
+        fn._t.q = v
+        return fn
+
+    def candidates(self, query, depth_dense=50, depth_sparse=100, filter=None, where=None, vector=None):
         """Everything either side found, unmerged, for a re-ranker of your own: [Cand(id, text, span, dense_rank,
         dense_score, sparse_rank, sparse_score)], the word side's texts first (in its order), then those only the
         dense side found. A side that did not find a text gives None for its rank and score. text / span: the part
@@ -455,6 +702,15 @@ class TextIndex:
         candidates are worth keeping is for the re-ranker to say."""
         if not isinstance(query, str): raise TypeError("candidates: the question must be a string")
         if not self._ids: return []
+        filter = self._inner_filter(filter)
+        if where is not None: filter = self._where(filter, where)
+        fn = self._qset(vector, "candidates")
+        try: out = self._candidates(query, depth_dense, depth_sparse, filter)
+        finally:
+            if fn is not None: fn._t.q = None
+        return [c._replace(id=self._name[c.id]) for c in out] if self._name else out
+
+    def _candidates(self, query, depth_dense, depth_sparse, filter):
         if not self._built: self.build()
         dl, sl, dp, sp = self._lists(query, max(int(depth_dense), int(depth_sparse), 1), filter)
         dl = (dl or [])[:max(int(depth_dense), 0)]; sl = (sl or [])[:max(int(depth_sparse), 0)]
@@ -474,19 +730,45 @@ class TextIndex:
         if e is None: e = len(tx) if tx is not None else None
         return Hit(d, score, None if tx is None else tx[a:e], dr, sr, (a, e))
 
-    def search(self, query, k=5, depth=100, filter=None, rerank=None, depth_dense=50, depth_sparse=100, select=None, select_from=18):
-        """The k best texts for a question: [Hit(id, score, text, dense_rank, sparse_rank, span)], best first. rerank: a
-        function (question, [texts]) -> one score per text, larger = better (a cross-encoder of your own). select: a
-        function (question, [texts]) -> positions; it is shown
-        the best select_from texts (after rerank, or of the merged order), the ones it names go first in its order,
-        the rest follow as they were. Positions out of range or named twice are ignored."""
+    def search(self, query=None, k=5, depth=100, filter=None, rerank=None, depth_dense=50, depth_sparse=100, select=None, select_from=18, where=None, vector=None):
+        """The k best texts for a question: [Hit(id, score, text, dense_rank, sparse_rank, span)], best first.
+        filter: the ids that may be answered (a set / list / array), or a function id -> True / False.
+        where: a condition on the fields given with add(fields=): {"genre": "scifi"}, {"year": {"$gte": 2000, "$lt": 2010}},
+        {"$or": [{"tags": "a"}, {"owner": {"$in": ["x", "y"]}}]} (all of it in kci_vec.where). Only texts that pass are
+        answered. A field name that no text has raises ValueError (a mistyped name would otherwise answer nothing).
+        With filter too, a text must pass both. Every hit carries its fields as hit.fields.
+        rerank: a function (question, [texts]) -> one score per text, larger = better (a cross-encoder of your own).
+        select: a function (question, [texts]) -> positions; it is shown the best select_from texts (after rerank, or
+        of the merged order), the ones it names go first in its order, the rest follow as they were. Positions out of
+        range or named twice are ignored.
+        vector: for an index made with dense="vectors", the question's vector. With mode="dense" the question itself
+        may be left out: search(vector=v)."""
+        if query is None and vector is not None and self.mode == "dense": query = ""
+        if not isinstance(query, str): raise TypeError("search: the question must be a string")
+        filter = self._inner_filter(filter)
+        if where is not None and self._ids: filter = self._where(filter, where)
+        fn = self._qset(vector, "search")
+        try: hits = self._search(query, k, depth, filter, rerank, depth_dense, depth_sparse, select, select_from)
+        finally:
+            if fn is not None: fn._t.q = None
+        nothing = {}
+        if self._name:                                       # the answers carry the ids as the caller gave them
+            out = []
+            for h in hits:
+                g = h._replace(id=self._name[h.id]); g.fields = self.fields.get(h.id, nothing); out.append(g)
+            return out
+        for h in hits: h.fields = self.fields.get(h.id, nothing)
+        return hits
+
+    def _search(self, query, k=5, depth=100, filter=None, rerank=None, depth_dense=50, depth_sparse=100, select=None, select_from=18):
+        """search() without where= and hit.fields; ids and filter are the numbers inside."""
         if not isinstance(query, str): raise TypeError("search: the question must be a string")
         k = _k1(k, "TextIndex search")
         if not self._ids: return []
         if not self._built: self.build()
         if rerank is not None:
             if not self.keep_text: raise RuntimeError("search: rerank= needs the texts (keep_text=True)")
-            cs = self.candidates(query, depth_dense, depth_sparse, filter)
+            cs = self._candidates(query, depth_dense, depth_sparse, filter)
             if not cs: return []
             sc = [float(x) for x in rerank(query, [c.text for c in cs])]
             if len(sc) != len(cs): raise ValueError("the rerank function must return one score per text")
@@ -495,7 +777,7 @@ class TextIndex:
             return self._select(query, hits, select, select_from)[:k] if select else hits
         if select is not None:
             if not self.keep_text: raise RuntimeError("search: select= needs the texts (keep_text=True)")
-            hits = self.search(query, k=max(int(k), int(select_from)), depth=depth, filter=filter)
+            hits = self._search(query, k=max(int(k), int(select_from)), depth=depth, filter=filter)
             return self._select(query, hits, select, select_from)[:k]
         depth = max(int(depth), int(k))
         dl, sl, dp, sp = self._lists(query, depth, filter)
@@ -525,11 +807,16 @@ class TextIndex:
         (hybrid.choose_weight, prefer=). Look at the table: if one end is far above the other, the weak side's model
         does not suit your texts, and a better model for that side helps more than any weight."""
         if self.mode != "hybrid": raise RuntimeError("tune: only for mode='hybrid'")
+        if isinstance(self._dense_fn, Vectors): raise RuntimeError("tune: not for an index of your own vectors (set w_dense yourself)")
         if not self._built: self.build()
         la, lb = [], []
         for q in questions:
             dl, sl, _, _ = self._lists(q, depth); la.append(dl or []); lb.append(sl or [])
-        w, table = choose_weight(la, lb, list(answers), k=k, method="mix", prefer=round(self.w_dense, 1))
+        answers = list(answers)
+        if self._name:                                       # string ids -> the numbers the two lists carry
+            num = self._num
+            answers = [({num[x]: g for x, g in a.items() if x in num} if isinstance(a, dict) else {num[x] for x in a if x in num}) for a in answers]
+        w, table = choose_weight(la, lb, answers, k=k, method="mix", prefer=round(self.w_dense, 1))
         self.w_dense = float(w)
         return self.w_dense, table
 
@@ -539,8 +826,9 @@ class TextIndex:
         are encrypted. Without a key the texts go to texts.json as they are. Returns True when the texts were written
         (False with keep_text=False)."""
         if not self._ids: raise RuntimeError("save: the index is empty")
-        if not self._built: self.build()
         kb = key.encode("utf-8") if isinstance(key, str) else key
+        if kb is not None and len(kb) == 0: raise ValueError("save: the key is empty (key=None saves without encryption)")
+        if not self._built: self.build()
         os.makedirs(path, exist_ok=True)
         if self.vec is not None and not self.vec.save(os.path.join(path, "dense.kvec"), kb): raise RuntimeError("save: writing dense.kvec failed")
         if self.sps is not None: self.sps.save(os.path.join(path, "sparse.kcs"), kb)       # raises when it fails
@@ -560,7 +848,19 @@ class TextIndex:
                 with open(tp, "wb") as f: f.write(raw)
             else:
                 with open(cp, "wb") as f: f.write(seal(raw, kb))
-        meta = dict(format=3, lang=self.lang, mode=self.mode, w_dense=self.w_dense, blocks=self._blocks, next=self._next,
+        fp, fcp = os.path.join(path, "fields.json"), os.path.join(path, "fields.kct")
+        for old in (fp, fcp):
+            if os.path.exists(old): os.remove(old)
+        if self.fields:
+            raw = json.dumps({str(i): f for i, f in self.fields.items()}, ensure_ascii=False).encode("utf-8")
+            with open(fp if kb is None else fcp, "wb") as f: f.write(raw if kb is None else seal(raw, kb))
+        np_, ncp = os.path.join(path, "names.json"), os.path.join(path, "names.kct")
+        for old in (np_, ncp):
+            if os.path.exists(old): os.remove(old)
+        if self._name:
+            raw = json.dumps({str(d): nm for d, nm in self._name.items()}, ensure_ascii=False).encode("utf-8")
+            with open(np_ if kb is None else ncp, "wb") as f: f.write(raw if kb is None else seal(raw, kb))
+        meta = dict(format=5 if isinstance(self._dense_fn, Vectors) else 4 if self._name else 3, names=bool(self._name), fields=bool(self.fields), lang=self.lang, mode=self.mode, w_dense=self.w_dense, blocks=self._blocks, sparse_blocks=self.sparse_blocks, next=self._next,
                     ids=sorted(self._ids), texts=with_text, encrypted=kb is not None,
                     dense=getattr(self._dense_fn, "name", None) or self._preset.get("dense"),
                     sparse=getattr(self._sparse_fn, "name", None) or self._preset.get("sparse"), sparse_dim=self._sparse_dim,
@@ -580,10 +880,12 @@ class TextIndex:
             with open(os.path.join(path, "meta.json"), encoding="utf-8") as f: meta = json.load(f)
         except (OSError, ValueError) as e:
             raise RuntimeError(f"load: {path} is not a saved TextIndex ({e})") from e
-        if meta.get("format") not in (1, 2, 3): raise RuntimeError("load: made by a newer version")
+        if meta.get("format") not in (1, 2, 3, 4, 5): raise RuntimeError("load: made by a newer version")
         kb = key.encode("utf-8") if isinstance(key, str) else key
         if meta.get("encrypted") and kb is None: raise RuntimeError("load: this index was saved with a key; pass key=")
+        if not meta.get("encrypted"): kb = None
         if sparse is None and meta.get("sparse") == CharBM25.name: sparse = CharBM25(dim=int(meta.get("sparse_dim") or (1 << 18)))
+        if dense is None and meta.get("dense") == Vectors.name and meta["mode"] != "sparse": dense = Vectors()
         ix = cls(meta["lang"], mode=meta["mode"], dense=dense, sparse=sparse, sparse_dim=meta.get("sparse_dim"),
                  w_dense=meta["w_dense"], verbose=verbose, chunk=meta.get("chunk", 0), overlap=meta.get("overlap"),
                  dense_chunk=meta.get("dense_chunk", meta.get("chunk", 0)), dedup=bool(meta.get("dedup", False)), device=device,
@@ -599,6 +901,7 @@ class TextIndex:
         if meta["mode"] != "sparse": ix.vec = KciVec.load(os.path.join(path, "dense.kvec"), key=kb, rerank=200)
         if meta["mode"] != "dense":  ix.sps = KciSparse.load(os.path.join(path, "sparse.kcs"), key=kb)
         ix._ids = set(int(i) for i in meta["ids"]); ix._next = int(meta["next"]); ix._blocks = bool(meta["blocks"]); ix._built = True
+        ix.sparse_blocks = bool(meta.get("sparse_blocks", False))
         for ent in (meta["rows"] if "rows" in meta else [[i, i, 0, None] for i in ix._ids]):
             r, d, a, e = ent[:4]; side = ent[4] if len(ent) > 4 else "b"
             ix._rows[int(r)] = (int(d), int(a), e if e is None else int(e)); ix._doc_rows.setdefault(int(d), []).append(int(r))
@@ -606,7 +909,17 @@ class TextIndex:
             if side != "s" and meta["mode"] != "sparse": ix._nside["d"] += 1
             if side != "d" and meta["mode"] != "dense": ix._nside["s"] += 1
         ix._row_next = int(meta.get("row_next", ix._next))
-        if texts is not None:
+        if meta.get("names"):
+            try:
+                with open(os.path.join(path, "names.json" if kb is None else "names.kct"), "rb") as f: raw = f.read()
+            except OSError as e:
+                raise RuntimeError(f"load: the file of the ids is missing ({e})") from e
+            for d, nm in json.loads((raw if kb is None else unseal(raw, kb)).decode("utf-8")).items():
+                if int(d) in ix._ids: ix._name[int(d)] = nm; ix._num[nm] = int(d)
+            if len(ix._name) != len(ix._ids): raise RuntimeError("load: the file of the ids does not match the index")
+        if texts is not None and ix._name:
+            ix.texts = {ix._num[i]: t for i, t in dict(texts).items() if i in ix._num}
+        elif texts is not None:
             ix.texts = {int(i): t for i, t in dict(texts).items()}
         elif meta.get("texts") and kb is not None:
             with open(os.path.join(path, "texts.kct"), "rb") as f: ix.texts = {int(i): t for i, t in json.loads(unseal(f.read(), kb).decode("utf-8")).items()}
@@ -614,6 +927,13 @@ class TextIndex:
             with open(os.path.join(path, "texts.json"), encoding="utf-8") as f: ix.texts = {int(i): t for i, t in json.load(f).items()}
         else:
             ix.keep_text = False
+        if meta.get("fields"):
+            try:
+                with open(os.path.join(path, "fields.json" if kb is None else "fields.kct"), "rb") as f: raw = f.read()
+            except OSError as e:
+                raise RuntimeError(f"load: the file of the fields is missing ({e})") from e
+            for i, rec in json.loads((raw if kb is None else unseal(raw, kb)).decode("utf-8")).items():
+                if int(i) in ix._ids: ix._put_fields(int(i), rec)
         return ix
 
     def __repr__(self):
