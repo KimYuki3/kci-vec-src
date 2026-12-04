@@ -25,7 +25,7 @@ jobs:
           ISA="-mcpu=apple-m1"; [ "$(uname -m)" = "arm64" ] || ISA="-march=haswell -maes"
           for t in test_filter test_incremental test_qg test_eps test_exact_filter test_filter_fill test_near_dup test_calibrate test_knn_graph test_ip test_l2 test_search_only test_readd test_same_id; do
             [ -f tests/$t.c ] || continue
-            if grep -q '#include "kci_vec.c"' tests/$t.c; then cc -O2 $ISA -I. tests/$t.c -lpthread -lm -o $t
+            if grep -qE '#include "(\.\./)?kci_vec\.c"' tests/$t.c; then cc -O2 $ISA -I. tests/$t.c -lpthread -lm -o $t
             else cc -O2 $ISA -I. tests/$t.c kci_vec.c -lpthread -lm -o $t; fi
             echo "== $t"; ./$t | tail -2
           done
