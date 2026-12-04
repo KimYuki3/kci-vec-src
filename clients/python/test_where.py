@@ -358,6 +358,25 @@ def _ask(j):
 ths = [_th.Thread(target=_ask, args=(j,)) for j in range(6)]; [t.start() for t in ths]; [t.join() for t in ths]
 check(not errs, "six threads asking at once: each gets the answer to its own vector")
 
+# folders whose names are not plain letters: the files land inside the folder and are read back
+pb = tempfile.mkdtemp()
+try:
+    names = ["索引", "索引2", "表の索引", "ソ連", "한글", "with space"]
+    for nm in names:
+        d = os.path.join(pb, nm); os.makedirs(d)
+        try:
+            px = new(); px.add(["red apples", "green tea"], ids=["a", "b"]); px.save(os.path.join(d, "t"), key="k")
+            py = TextIndex.load(os.path.join(d, "t"), key="k", dense=dense, sparse=sparse, verbose=False)
+            kv = KciVec(8); kv.add_many(np.arange(20), np.random.default_rng(3).standard_normal((20, 8)).astype(np.float32)); kv.build(); kv.save(os.path.join(d, "v.kv"))
+            kw = KciVec.load(os.path.join(d, "v.kv"))
+            okp = (py.search("green tea", k=1)[0].id == "b" and {"sparse.kcs", "dense.kvec"} <= set(os.listdir(os.path.join(d, "t"))) and sorted(os.listdir(d)) == ["t", "v.kv"] and len(kw.search(np.ones(8, dtype=np.float32), 3)) == 3)
+        except Exception as e:
+            okp = False; nm = f"{nm}: {type(e).__name__} {e}"
+        check(okp, f"a folder named {ascii(nm)}: saved inside it and read back")
+    check(sorted(os.listdir(pb)) == sorted(names), "and nothing was written beside the folders")
+finally:
+    shutil.rmtree(pb, ignore_errors=True)
+
 # save / load, plain and with a key
 tmp = tempfile.mkdtemp()
 try:

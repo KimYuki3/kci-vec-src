@@ -14,7 +14,7 @@ import threading
 import numpy as np
 
 from .hybrid import rrf, mix, choose_weight
-from . import _id1, _ids_u64, _k1, _filter_ids
+from . import _id1, _ids_u64, _k1, _filter_ids, _fs
 
 c_f32p = C.POINTER(C.c_float)
 c_u32p = C.POINTER(C.c_uint32)
@@ -221,7 +221,7 @@ class KciSparse:
     def save(self, path, key=None):
         """Write the index to `path` with everything built so far, so load() needs no build. key: bytes or None."""
         kp = (bytes(key), len(key)) if key else (None, 0)
-        if self.lib.kci_sparse_save(self._s, os.fsencode(path), *kp) != 0:
+        if self.lib.kci_sparse_save(self._s, _fs(path), *kp) != 0:
             raise RuntimeError("kci_sparse_save failed")
 
     @classmethod
@@ -230,7 +230,7 @@ class KciSparse:
         one is given (or the other way round) -> RuntimeError."""
         lib = _lib()
         kp = (bytes(key), len(key)) if key else (None, 0)
-        p = lib.kci_sparse_load(os.fsencode(path), *kp)
+        p = lib.kci_sparse_load(_fs(path, True), *kp)
         if not p:
             raise RuntimeError("load failed (wrong key, damaged file, or file missing)")
         self = cls.__new__(cls)

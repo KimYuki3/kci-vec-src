@@ -320,6 +320,32 @@ def _ids_u64(ids, n, what):
     return np.array([_id1(x, what) for x in a.tolist()], dtype=np.uint64)
 
 
+def _fs(path, existing=False):
+    """A path as the bytes the C library opens. On Windows the library opens files with the system's code page
+    (fopen), not UTF-8: it is given the path in that code page; a path the code page cannot write goes by its short
+    (8.3) name.
+    existing=True (load): a file an earlier version wrote under the garbled name is still found."""
+    p = os.fspath(path)
+    if isinstance(p, bytes): return p
+    if sys.platform != "win32": return os.fsencode(p)
+    if existing and not os.path.exists(p):
+        try:
+            old = p.encode("utf-8")
+            if os.path.exists(old.decode("mbcs")): return old
+        except (UnicodeError, ValueError): pass
+    try: return p.encode("mbcs", "strict")
+    except UnicodeEncodeError: pass
+    full = os.path.abspath(p); head, tail = os.path.split(full)
+    buf = C.create_unicode_buffer(32768)
+    for whole, part, rest in ((True, full, ""), (False, head, tail)):  # the file itself (it exists), or its folder + the name
+        n = C.windll.kernel32.GetShortPathNameW(part, buf, len(buf))
+        if 0 < n < len(buf):
+            try: return (buf.value if whole else os.path.join(buf.value, rest)).encode("mbcs", "strict")
+            except UnicodeEncodeError: pass
+    raise ValueError(f"kci_vec: this Windows cannot hand the path {p!r} to the library (characters outside the system's "
+                     "code page, and the drive keeps no short names): use a path in plain letters")
+
+
 def _key_bytes(key):
     """a passphrase as bytes: str as UTF-8 (as TextIndex does), bytes as they are, None / empty -> None"""
     if not key:
@@ -1241,7 +1267,7 @@ class KciVec:
     def compact(self):
         self._live("compact")
         n = self.lib.kci_vec_compact(self._v); self.qg = False; self._searcher(reset=True); return n
-    def float_mmap(self, path): return self.lib.kci_vec_float_mmap(self._v, path.encode()) == 0
+    def float_mmap(self, path): return self.lib.kci_vec_float_mmap(self._v, _fs(path)) == 0
 
     # ---- persistence (encrypted at rest if key given: AES-256-CTR + AES-256-CMAC) ----
     def save(self, path, key=None):
@@ -1250,7 +1276,7 @@ class KciVec:
             raise ValueError("kci_vec: the index is closed")
         key = _key_bytes(key)
         kp = (C.c_char_p(key), len(key)) if key else (None, 0)
-        if self.lib.kci_vec_save(self._v, os.fsencode(path), kp[0], kp[1]) != 0:
+        if self.lib.kci_vec_save(self._v, _fs(path), kp[0], kp[1]) != 0:
             raise RuntimeError(f"save failed: cannot write {os.fspath(path)!r}")
         return True
 
@@ -1265,7 +1291,7 @@ class KciVec:
         if key and _file_encrypted(path) is False:
             raise RuntimeError("load failed: a key was given but the file is not encrypted (it may have been replaced)")
         kp = (C.c_char_p(key), len(key)) if key else (None, 0)
-        h = lib.kci_vec_load(os.fsencode(path), kp[0], kp[1])
+        h = lib.kci_vec_load(_fs(path, True), kp[0], kp[1])
         if not h:
             raise RuntimeError("load failed (wrong key, damaged file, or file missing)")
         v = cls(lib.kci_vec_dim(h), _handle=h, rerank=rerank)
@@ -1292,7 +1318,7 @@ class KciVec:
         save(path, key). For the machine that wrote it (byte order). Returns True, or raises."""
         if not hasattr(self.lib, "kci_vec_image_save"):
             raise RuntimeError("this libkci_vec has no kci_vec_image_save (rebuild the library)")
-        if self.lib.kci_vec_image_save(self._v, os.fsencode(path)) != 0:
+        if self.lib.kci_vec_image_save(self._v, _fs(path)) != 0:
             raise RuntimeError("kci_vec_image_save failed (cannot write the file, or the floats are mapped from a file)")
         return True
 
@@ -1303,7 +1329,7 @@ class KciVec:
         lib = _lib()
         if not hasattr(lib, "kci_vec_attach"):
             raise RuntimeError("this libkci_vec has no kci_vec_attach (rebuild the library)")
-        h = lib.kci_vec_attach(os.fsencode(path))
+        h = lib.kci_vec_attach(_fs(path, True))
         if not h:
             raise RuntimeError("attach failed (file missing, not an image, or damaged)")
         v = cls(lib.kci_vec_dim(h), _handle=h, rerank=rerank)
