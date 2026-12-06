@@ -42,4 +42,4 @@ w = KciVec.load("index.kv", key=b"secret")
   PDF with `pypdf`), `kci-vec search my_index "paid leave days"` asks. The same as `python -m kci_vec`.
 - Tests without a model: `KCI_VEC_LIB=/path/libkci_vec.so python clients/python/test_smoke.py`, `test_hybrid.py`.
 
-Full guide: [docs/API.md](../../docs/API.md) (日本語: [docs/API_ja.md](../../docs/API_ja.md)). Benchmark numbers: the repository root README.
+Full guide: [docs/API.md](https://github.com/KimYuki3/kci-vec-src/blob/main/docs/API.md) (日本語: [docs/API_ja.md](https://github.com/KimYuki3/kci-vec-src/blob/main/docs/API_ja.md)). Benchmark numbers: the [README of the source repository](https://github.com/KimYuki3/kci-vec-src#readme).
