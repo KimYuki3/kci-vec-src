@@ -4,4 +4,5 @@ prebuilds/
 node_modules/
 package-lock.json
 LICENSE
+AI_GUIDE.md
 *.tgz

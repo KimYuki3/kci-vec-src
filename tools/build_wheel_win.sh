@@ -7,7 +7,7 @@ OUT=${1:?out dir}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 ST="$OUT/stage"; rm -rf "$ST"; mkdir -p "$ST/kci_vec"
-cp "$ROOT"/clients/python/kci_vec/*.py "$ST/kci_vec/"
+cp "$ROOT"/clients/python/kci_vec/*.py "$ROOT"/clients/python/kci_vec/AI_GUIDE.md "$ST/kci_vec/"
 cp "$ROOT"/clients/python/pyproject.toml "$ROOT"/clients/python/setup.py "$ROOT"/clients/python/README.md "$ROOT"/LICENSE "$ST/"
 # one ISA level: x86-64-v3 (AVX2, FMA, F16C, BMI2) + AES. -static: no MinGW runtime DLLs beside the wheel.
 # -fno-ipa-bit-cp: built with it by MinGW gcc 16.1, the library put nearly equal vectors in a wrong order

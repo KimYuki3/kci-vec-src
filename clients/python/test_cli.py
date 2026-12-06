@@ -264,6 +264,30 @@ try:
     check(rc == 2 and "encrypted" in err and "--ask-key" in err and "Traceback" not in err, "without the passphrase: said, with the way to give it")
     rc, out, err = run("search", ex, "paid leave", env={"KCI_VEC_KEY": "wrong"})
     check(rc == 2 and "wrong passphrase" in err and "Traceback" not in err, "a wrong passphrase is said")
+    # ---- kci-vec guide: the page for AI coding assistants. Its Python recipes are run here as they stand.
+    code, out, err = run("guide")
+    gp = os.path.join(HERE, "kci_vec", "AI_GUIDE.md")
+    if not os.path.exists(gp):                      # run against an installed package: the page is beside it
+        import kci_vec as _kv
+        gp = os.path.join(os.path.dirname(os.path.abspath(_kv.__file__)), "AI_GUIDE.md")
+    with open(gp, encoding="utf-8") as f: guide = f.read()
+    check(code == 0 and out.replace("\r\n", "\n") == guide and guide.startswith("# kci-vec: guide for AI coding assistants"), "guide: prints the page")
+    check(all(ord(c) < 128 for c in guide), "guide: plain ASCII (any console and any tool reads it)")
+    for other in (os.path.join(HERE, "..", "..", "llms.txt"),):
+        if os.path.exists(other):
+            with open(other, encoding="utf-8") as f: check(f.read() == guide, "guide: llms.txt at the top of the repository is the same page")
+    import re
+    blocks = re.findall(r"### ([A-H])\. [^\n]*\n(?:(?!### ).)*?```python\n(.*?)```", guide, flags=re.S)
+    gd = os.path.join(tmp, "guide_run"); os.makedirs(gd)
+    ran = []
+    for letter, block in blocks:
+        with open(os.path.join(gd, "recipe.py"), "w", encoding="utf-8") as f: f.write(block)
+        e = dict(os.environ); e["PYTHONPATH"] = HERE + os.pathsep + e.get("PYTHONPATH", "")
+        r = subprocess.run([sys.executable, "-W", "ignore", "recipe.py"], capture_output=True, env=e, cwd=gd)
+        if r.returncode == 0: ran.append(letter)
+        else: print("     recipe", letter, "failed:", r.stderr.decode("utf-8", "replace")[-400:])
+    check(ran == ["B", "D", "E"], f"guide: the Python recipes run as they stand, their asserts hold ({ran})")
+    check(all(("| " + x + " |") in guide for x in "ABCDFG") and "| E / H |" in guide, "guide: every recipe is in the table of cases")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

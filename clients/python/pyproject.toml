@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kci-vec"
-version = "0.2.30"
+version = "0.2.31"
 description = "Embedded vector search — in-process, int8, optional AES-256 encryption at rest, no server"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -26,4 +26,4 @@ kci-vec = "kci_vec.__main__:main"
 packages = ["kci_vec"]
 
 [tool.setuptools.package-data]
-kci_vec = ["*.dll", "*.so", "*.dylib"]
+kci_vec = ["*.dll", "*.so", "*.dylib", "AI_GUIDE.md"]

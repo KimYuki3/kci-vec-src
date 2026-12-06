@@ -81,3 +81,33 @@ export class Store {
   static load(dir: string, key?: string | Uint8Array | null): Store;
   close(): void;
 }
+
+/** texts in, a question in words in, the texts nearest in meaning out; saved as a folder the Python client also opens */
+export type Embed = (texts: string[], isQuery: boolean) => Promise<Vector[]> | Vector[];
+export interface TextHit { id: string; score: number; /** the part of the text that matched */ text: string; /** its [start, end] in characters */ span: [number, number]; fields: Fields; }
+export class TextIndex {
+  /**
+   * Nothing given: a language model run by the package @huggingface/transformers (install it beside kci-vec).
+   * embed: a function of your own instead. lang: 'ja' | 'en' (taken from the first texts when left out).
+   * chunk: the length in characters of the parts a long text is cut into (0 = never cut).
+   */
+  constructor(opts?: { model?: string; embed?: Embed; lang?: 'ja' | 'en'; chunk?: number; overlap?: number });
+  readonly size: number;
+  readonly dim: number;
+  readonly model: string;
+  readonly lang: 'ja' | 'en' | null;
+  readonly chunk: number | null;
+  ids(): string[];
+  has(id: string): boolean;
+  get(id: string): { text: string; fields: Fields } | null;
+  /** ids left out: '1', '2', ... An id that is already there is refused unless replace is true; a call that throws has added nothing */
+  add(texts: string[] | string, opts?: { ids?: string[]; fields?: (Fields | null)[]; replace?: boolean }): Promise<string[]>;
+  delete(id: string): boolean;
+  /** best first (larger = nearer); a text is answered once, by its best part */
+  search(query: string, k?: number, opts?: { where?: Condition; filter?: Iterable<string> }): Promise<TextHit[]>;
+  /** key: a passphrase; the index, the ids, the texts and the fields are then encrypted */
+  save(dir: string, key?: string | Uint8Array | null): void;
+  /** an index made with a function of your own needs it again: { embed } */
+  static load(dir: string, key?: string | Uint8Array | null, opts?: { embed?: Embed }): TextIndex;
+  close(): void;
+}

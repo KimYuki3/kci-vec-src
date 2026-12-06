@@ -223,3 +223,4 @@ module.exports = (KciVec, lib, keyBytes) => class Store {
   /** Free the index now. */
   close() { if (this.#vec) { this.#vec.close(); this.#vec = null; } this.#num.clear(); }
 };
+module.exports.checkFields = checkFields;

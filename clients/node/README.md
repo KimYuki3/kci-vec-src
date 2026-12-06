@@ -1,5 +1,7 @@
 # kci-vec for Node.js (experimental)
 
+Using an AI coding assistant? Point it at `AI_GUIDE.md` in this package: one page with a recipe for each case.
+
 Vector search inside your Node.js program. No server, no runtime dependencies; the index can be saved to an
 encrypted file. With nothing else given, a search misses no row.
 
@@ -65,7 +67,48 @@ const again = Store.load('my_store', 'a passphrase');
 | `get(id)`, `has(id)`, `delete(id)`, `ids()`, `size`, `dim`, `metric` | |
 | `save(dir, key)`, `Store.load(dir, key)` | the folder is the one the Python client writes for `TextIndex(mode="dense", dense="vectors")` with string ids: either opens the other's |
 
-No language model runs in the Node client: texts are kept and returned, not read.
+With `Store` the vectors are yours. `TextIndex` (next) makes them from the texts.
+
+## TextIndex: texts in, a question in words, the nearest texts out
+
+```sh
+npm install kci-vec @huggingface/transformers
+```
+
+```js
+const { TextIndex } = require('kci-vec');
+
+const ix = new TextIndex();
+await ix.add(['Paid leave: 10 days are granted after six months of service.',
+              'Expense reports close at the end of the month.'],
+             { ids: ['leave', 'expense'], fields: [{ year: 2025 }, { year: 2024 }] });
+const hits = await ix.search('how many days off do I get', 3);   // [{ id, score, text, span, fields }], best first
+ix.save('my_index', 'a passphrase');                             // a folder; without the key nothing in it is readable
+const again = TextIndex.load('my_index', 'a passphrase');
+```
+
+- The language model (`intfloat/multilingual-e5-small`, MIT; it reads Japanese, English and many other languages) runs
+  on this machine through the package `@huggingface/transformers`. The first use downloads it (about 500 MB); after
+  that nothing leaves the machine.
+- A long text is cut into parts and every part is indexed, so the end of a long text is found too. A hit's `text` is
+  the part that matched, `span` its place in the whole text (`get(id)` gives the whole text).
+- It is a small model: it finds texts that say the same in other words, but not always (a synonym it does not know,
+  a question in another language than the text). For better answers give a function of your own, for example one
+  that calls an embedding service:
+
+```js
+const ix = new TextIndex({ embed: async (texts, isQuery) => vectorsFromYourModel(texts) });   // one vector per text
+```
+
+| Call | What it does |
+|---|---|
+| `new TextIndex({ model, embed, lang, chunk })` | `model`: another model of the hub in ONNX form. `embed`: your own function instead. `lang`: `'ja'` or `'en'` (taken from the first texts when left out; it sets the length of the parts). `chunk`: that length in characters (0 = never cut) |
+| `await add(texts, { ids, fields, replace })` | `ids` left out: `'1'`, `'2'`, ... An id that is already there is refused unless `replace: true`. A call that throws has added nothing |
+| `await search(question, k, { where, filter })` | best first; a text is answered once, by its best part. `where`: a condition on the fields (below); `filter`: the ids that may be answered |
+| `get(id)`, `has(id)`, `delete(id)`, `ids()`, `size`, `model`, `lang` | |
+| `save(dir, key)`, `TextIndex.load(dir, key, { embed })` | the folder is the one the Python client writes for `TextIndex("en", mode="dense")` with string ids: with the default model either opens the other's. An index made with your own function needs it again at `load` |
+
+Searching by words and the two together (hybrid) are in the Python client only.
 
 Fields beside the vectors (genre, year, owner ...): keep them yourself, ask by a condition.
 
@@ -85,7 +128,7 @@ Limits
 - `knnGraph`, `compact` and `save` block the event loop while they run; the build and the search have async forms.
 - One index belongs to one JavaScript thread (the main thread or one worker). While `searchAsync` calls are under way the index cannot be changed.
 - A filter is a set of ids, not a function; the fields themselves are not stored in the index or its file.
-- The partitioned lists, the quantized graph and the text layer of the Python client are not here.
+- The partitioned lists, the quantized graph, and the word search and hybrid search of the Python client's text layer are not here.
 - A file saved here is read by the Python client and the other way round (the same format and keys).
 - Marked experimental: names and defaults may still change.
 
@@ -95,6 +138,7 @@ From the source repository (the folder `clients/node`):
 npm install        # fetches node-api-headers (headers for the build) and builds build/kci_vec.node
 node test.js       # needs gcc (MinGW-w64 on Windows) or cc for the build; "node build.js" builds again
 node test_store.js
+node test_text.js   # TextIndex with a small embedding function made for the test (no model needed)
 node test_fuzz.js  # random indexes and changes, every answer against the exact one (about a minute)
 ```
 

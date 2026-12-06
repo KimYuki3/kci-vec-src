@@ -397,12 +397,16 @@ def cmd_delete(a):
     if absent and not gone: raise Stop("nothing was removed")
 
 
+def cmd_guide(a):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "AI_GUIDE.md"), encoding="utf-8") as f: sys.stdout.write(f.read())
+
+
 def main(argv=None):
     for s in (sys.stdout, sys.stderr):                  # a console that cannot show a character prints ? instead of stopping
         try: s.reconfigure(errors="replace")
         except (AttributeError, ValueError): pass
     p = argparse.ArgumentParser(prog="kci-vec", description="Search text files on this machine. The index is a folder; nothing leaves the machine.")
-    sub = p.add_subparsers(dest="cmd", metavar="{add,search,info,delete}")
+    sub = p.add_subparsers(dest="cmd", metavar="{add,search,info,delete,guide}")
     def keyed(x): x.add_argument("--ask-key", action="store_true", help="ask for the passphrase of an encrypted index (or set KCI_VEC_KEY)")
     x = sub.add_parser("add", help="put files or folders into an index (made when it is not there)")
     x.add_argument("index"); x.add_argument("paths", nargs="+", metavar="file_or_folder")
@@ -423,6 +427,9 @@ def main(argv=None):
     keyed(x); x.set_defaults(fn=cmd_info)
     x = sub.add_parser("delete", help="take files out of an index"); x.add_argument("index"); x.add_argument("paths", nargs="+", metavar="file")
     keyed(x); x.set_defaults(fn=cmd_delete)
+    # guide: the page for AI coding assistants (which class for which case, a recipe each, what goes wrong)
+    x = sub.add_parser("guide", help="print the guide for AI coding assistants (how to use kci-vec from Python, Node.js and the command line)")
+    x.set_defaults(fn=cmd_guide)
     a = p.parse_args(argv)
     if not a.cmd: p.print_help(); return 2
     if a.cmd == "search" and a.k < 1: print("kci-vec: -k must be 1 or more", file=sys.stderr); return 2

@@ -25,6 +25,9 @@ Contents: [1. Plain text](#1-plain-text-textindex) · [2. Your own vectors](#2-y
 
 ---
 
+Using an AI coding assistant? `kci-vec guide` prints one page written for it: which class for which case, a recipe
+for each, and what goes wrong (the same page is `llms.txt` at the top of the repository).
+
 ## 1. Plain text (TextIndex)
 
 You hand over texts; they are indexed inside. The index has a side that searches by meaning and a

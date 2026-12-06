@@ -271,4 +271,4 @@ class KciVec {
   close() { if (this.#h) { lib.close(this.#h); this.#h = null; } }
 }
 
-module.exports = { KciVec, Store: require('./store.js')(KciVec, lib, keyBytes), where: require('./where.js') };
+module.exports = { KciVec, Store: require('./store.js')(KciVec, lib, keyBytes), TextIndex: require('./text.js')(KciVec, lib, keyBytes), where: require('./where.js') };

@@ -8,6 +8,7 @@ test_*
 !tests/test_*.c
 !clients/python/test_*.py
 !clients/node/test*.js
+!clients/node/test_text_cases.json
 __pycache__/
 *.kv
 !tests/data/*.kv

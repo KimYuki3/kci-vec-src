@@ -10,7 +10,7 @@
 | 形 | C のファイル 1 つ (`kci_vec.c` + `kci_vec.h`)。ほかのライブラリに依存しません。Python からも呼べます |
 | 向く場面 | 社内のシステム、手元の端末、製品に組み込む検索。データを外のサービスに預けられない所 |
 | 大きさの目安 | 数万〜数百万件。探すのは 1 次元 1 バイトの行の上です。既定では、上位の候補を正確に比べ直すために float のベクトルも持ちます。`rerank=0` にすると 1 バイトの行だけになり、メモリは float の約 4 分の 1 ですが、取りこぼしが増えます |
-| いまの版 | 0.2.30 (2026-12-04)。版ごとの変更は [配布のページ](https://github.com/KimYuki3/kci-vec-dist/releases)。評価用の配布物 (wheel) は [kci-vec-dist](https://github.com/KimYuki3/kci-vec-dist) |
+| いまの版 | 0.2.31 (2026-12-06)。版ごとの変更は [配布のページ](https://github.com/KimYuki3/kci-vec-dist/releases)。評価用の配布物 (wheel) は [kci-vec-dist](https://github.com/KimYuki3/kci-vec-dist) |
 | 段階 | 研究段階です。数字はすべて開発者自身の計測で、第三者の確認はまだ受けていません |
 
 ## 最初の 10 分: 文章を入れて、質問する
@@ -192,7 +192,8 @@ SELECT id, score FROM kci_vec_search('docs', '[0.1, ...]'::vector, 10);
 | `kci_vec.c` / `kci_vec.h` | 本体 |
 | `kci_sparse.c` | 言葉の一致の索引 (ハイブリッド検索用) |
 | `clients/python/` | Python から使う (`kci_vec`、`kci_vec.text`、`kci_vec.hybrid`) |
-| `clients/node/` | Node.js から使う (実験的。`npm install kci-vec`) |
+| `clients/node/` | Node.js から使う (実験的。`npm install kci-vec`)。自分のベクトルに番号・本文・付帯情報を付けて入れる (`Store`)、文章のまま入れて意味で探す (`TextIndex`) |
+| `llms.txt` | AI の助手に向けた 1 枚の手引き。場面ごとにどの部品を使うかと、その見本 (`kci-vec guide` で出ます) |
 | `pg/` | PostgreSQL の拡張 |
 | `tests/` | 試験 |
 | `docs/quickstart_text_ja.md` | 文章の層の、最初の 10 分 |
