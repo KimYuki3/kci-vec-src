@@ -6,7 +6,7 @@ OUT=${1:?out dir}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 ST="$OUT/stage"; rm -rf "$ST"; mkdir -p "$ST/kci_vec"
-cp "$ROOT"/clients/python/kci_vec/*.py "$ST/kci_vec/"
+cp "$ROOT"/clients/python/kci_vec/*.py "$ROOT"/clients/python/kci_vec/AI_GUIDE.md "$ST/kci_vec/"
 cp "$ROOT"/clients/python/pyproject.toml "$ROOT"/clients/python/setup.py "$ROOT"/clients/python/README.md "$ROOT"/LICENSE "$ST/"
 ARCH=$(uname -m)
 if [ "$ARCH" = "arm64" ]; then
