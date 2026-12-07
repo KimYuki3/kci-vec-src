@@ -1,0 +1,85 @@
+# Linux arm64 (aarch64): build the engine and the wheel inside ubuntu:22.04 (glibc 2.35, so the wheel is tagged
+# manylinux_2_35_aarch64 like the x86-64 one), run the tests against the installed wheel there and on a newer distro.
+# Started by hand only (gh workflow run wheel-linux-arm64.yml -f ref=v0.2.33). Nothing is published from here;
+# the wheel is kept as an artifact of the run.
+# The library is built for plain ARMv8-A (no dot-product or crypto extensions), so it loads on every 64-bit ARM
+# Linux machine, the Raspberry Pi 4 included.
+name: wheel-linux-arm64
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: tag or commit to build
+        required: true
+        default: v0.2.33
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: the test script (the tag being built may not carry it)
+        run: |
+          cat > "$RUNNER_TEMP/whl_tests.sh" <<'EOS'
+          set -eo pipefail
+          SRC=$1; mkdir /run_t && cd /run_t
+          for f in test_smoke.py test_sparse.py test_hybrid.py test_defaults.py test_filter_large.py test_calibrate.py test_near_equal.py test_knn_graph.py test_score_exact.py test_half_exact.py test_threads.py test_fuzz_defaults.py test_fuzz_sparse.py test_where.py test_cli.py test_text_exact.py; do cp $SRC/clients/python/$f . ; done
+          cp $SRC/tools/run_doc_code.py $SRC/docs/API.md .
+          python -c "import kci_vec, platform; print(platform.machine(), kci_vec.__file__)"
+          for t in test_smoke.py test_sparse.py test_hybrid.py; do python $t | tail -3; done
+          python test_defaults.py > defaults.out || { cat defaults.out; exit 1; }
+          tail -1 defaults.out
+          for t in test_filter_large.py test_calibrate.py test_near_equal.py test_knn_graph.py test_score_exact.py test_half_exact.py test_threads.py test_fuzz_defaults.py test_fuzz_sparse.py test_where.py test_cli.py test_text_exact.py; do python $t > t.out || { cat t.out; exit 1; }; tail -1 t.out; done
+          python run_doc_code.py API.md notext | tail -6
+          python -c "from kci_vec.text import TextIndex; ix = TextIndex('en', mode='sparse', sparse='bm25', verbose=False); ix.add(['paid leave is ten days', 'expenses close at month end']); print(ix.search('how many days of leave', k=1)[0].text)"
+          EOS
+      - name: build and test in ubuntu:22.04
+        run: |
+          set -eo pipefail
+          mkdir -p "$RUNNER_TEMP/whl"
+          docker run --rm -v "$PWD":/src:ro -v "$RUNNER_TEMP/whl":/out ubuntu:22.04 bash -c '
+            set -eo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq >/dev/null; apt-get install -y -qq gcc python3 python3-pip python3-venv binutils >/dev/null 2>&1
+            uname -m; gcc --version | head -1; ldd --version | head -1
+            cp -r /src /w; cd /w
+            ISA="-march=armv8-a"
+            # C tests, the engine built with the same flags as the wheel
+            for t in test_filter test_incremental test_qg test_eps test_exact_filter test_filter_fill test_near_dup test_calibrate test_knn_graph test_ip test_l2 test_search_only test_readd test_same_id test_crypto; do
+              [ -f tests/$t.c ] || continue
+              if grep -qE "#include \"(\.\./)?kci_vec\.c\"" tests/$t.c; then gcc -O2 $ISA -I. tests/$t.c -lpthread -lm -o $t
+              else gcc -O2 $ISA -I. tests/$t.c kci_vec.c -lpthread -lm -o $t; fi
+              echo "== $t"; ./$t | tail -2
+            done
+            F="-O3 -fno-strict-aliasing -std=gnu11 -shared -fPIC $ISA"
+            P=clients/python/kci_vec
+            rm -f $P/*.so $P/*.dll $P/*.dylib
+            gcc $F -I. kci_vec.c -o $P/libkci_vec.so -lpthread -lm
+            gcc $F -I. kci_sparse.c -o $P/libkci_sparse.so -lpthread -lm
+            strip --strip-unneeded $P/libkci_vec.so $P/libkci_sparse.so
+            echo "exported kci_vec_* symbols: $(nm -D $P/libkci_vec.so | grep -c " T kci_vec_")"
+            python3 -m pip -q install -U "setuptools>=68" wheel >/dev/null 2>&1
+            cd clients/python && rm -rf build *.egg-info && KCI_VEC_PREBUILT=1 python3 setup.py -q bdist_wheel --plat-name manylinux_2_35_aarch64 -d /out
+            ls -la /out; sha256sum /out/*.whl; python3 -m zipfile -l /out/*.whl
+          '
+      - name: tests against the installed wheel (ubuntu:22.04, Python 3.10)
+        run: |
+          docker run --rm -v "$PWD":/src:ro -v "$RUNNER_TEMP/whl":/whl:ro -v "$RUNNER_TEMP/whl_tests.sh":/t.sh:ro ubuntu:22.04 bash -c '
+            set -eo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq >/dev/null; apt-get install -y -qq python3 python3-pip python3-venv >/dev/null 2>&1
+            python3 -m venv /t && . /t/bin/activate && pip -q install /whl/*.whl
+            bash /t.sh /src'
+      - name: tests against the installed wheel (python:3.13, Debian)
+        run: |
+          docker run --rm -v "$PWD":/src:ro -v "$RUNNER_TEMP/whl":/whl:ro -v "$RUNNER_TEMP/whl_tests.sh":/t.sh:ro python:3.13 bash -c '
+            set -eo pipefail
+            python -m venv /t && . /t/bin/activate && pip -q install /whl/*.whl
+            bash /t.sh /src'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-linux-arm64
+          path: ${{ runner.temp }}/whl/*.whl
+          retention-days: 14
