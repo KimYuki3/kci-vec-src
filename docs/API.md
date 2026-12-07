@@ -6,7 +6,7 @@ How to use KCI-Vec from Python and from C: what each function does, which settin
 If you are new, read [the first ten minutes](quickstart_text.md) first.
 
 ```sh
-pip install kci-vec          # Linux x86-64, Windows x86-64, macOS (from 0.2.16). Python 3.10 or later
+pip install kci-vec          # Linux x86-64 and arm64, Windows x86-64, macOS. Python 3.10 or later
 ```
 
 To build from source, run `pip install .` in `clients/python` of this repository (needs gcc or clang).
@@ -209,6 +209,32 @@ index = VectorStoreIndex.from_vector_store(store, embed_model=embed_model)
 - `KciVecVectorStore(words=True)` also keeps the words of the texts: `"hybrid"` (embedding and words together; `alpha` 0 to 1, 1 = the embedding only) and `"text_search"` / `"sparse"` (words only, as written) are then answered. `lang="en"` for texts mainly in English. A store made without `words=True` refuses these and says so. The other modes are refused by name. (MMR and `words=True`: from 0.2.30.)
 - Metadata values: strings, numbers, True / False, None. `persist` writes a local folder (not through `fs=`). Scores are cosines: larger = nearer.
 - Tried with llama-index-core 0.14.26 (Linux, Windows).
+
+### Code written for Chroma or faiss
+
+Change the import; the rest of the code stays. Every search then returns the exact nearest (no row missed).
+
+```py
+from kci_vec import chroma as chromadb               # was: import chromadb
+client = chromadb.PersistentClient(path="./db")      # or chromadb.Client() in memory
+col = client.get_or_create_collection("docs", metadata={"hnsw:space": "cosine"})
+col.add(ids=["a", "b"], embeddings=vectors[:2], documents=["red apples", "green tea"], metadatas=[{"kind": "fruit"}, {"kind": "drink"}])
+res = col.query(query_embeddings=[question_vector], n_results=1, where={"kind": "drink"})
+print(res["ids"][0], res["distances"][0], res["documents"][0])
+```
+
+```py
+from kci_vec import faiss                            # was: import faiss
+index = faiss.IndexFlatIP(384)
+index.add(vectors)                                   # float32 [n, 384]
+D, I = index.search(queries, 10)                     # [nq, 10] each, as faiss returns them
+faiss.write_index(index, "my.index"); index = faiss.read_index("my.index")
+```
+
+- Chroma: `Client` / `PersistentClient`, the collection functions `add`, `upsert`, `update`, `query`, `get`, `delete`, `count`, `peek`, `modify`, with `where` ($eq $ne $gt $gte $lt $lte $in $nin $contains $and $or) and `where_document` ($contains $not_contains $regex $not_regex). Distances as Chroma gives them (`l2` the default: squared distance; `cosine`: 1 − cosine; `ip`: 1 − inner product). Texts without vectors need `embedding_function=`, as in Chroma; with none, all-MiniLM-L6-v2 (Chroma's default model) is loaded through transformers. `PersistentClient` keeps kci-vec's own folder (chromadb cannot open it, nor this one chromadb's). There is no `HttpClient`.
+- faiss: `IndexFlatL2`, `IndexFlatIP`, `IndexFlat`, `IndexIDMap`, and `IndexHNSWFlat` / `IndexIVFFlat`, which answer exactly as the flat ones do (their tuning settings are accepted and not used). `add`, `add_with_ids`, `search`, `remove_ids`, `reconstruct`, `reset`, `normalize_L2`, `write_index` / `read_index` (kci-vec's own file). Not `range_search` or the compressed indexes (PQ, SQ).
+- Both keep a copy of the vectors beside the index (about twice the memory of the vectors). The first search after adding builds the index (100,000 x 384: about 1.3 s); later adds go in without building again.
+- Checked against chromadb 1.5.9 and faiss-cpu 1.16.1: the same answers as faiss' flat indexes; never farther than Chroma's.
 
 ### Your own vectors, with ids, texts and fields
 
@@ -578,8 +604,8 @@ Taking the top 100 (`k=100`) needs a larger `ef` than taking the top 10.
 - **One-way operations.** After `half_floats()`, `search_only()` or `float_mmap()` some rebuilds and saves no longer work. Build and save what you need first.
 - **The key of a saved file.** Without the key the file cannot be opened. There is no way to recover a key.
 - **Where it runs.**
-  - The distributed wheels: Linux x86-64 with AVX2 (AVX-512 where present), Windows x86-64 with AVX2, macOS (Apple silicon; Intel Macs with AVX2).
-  - From source it also builds on other ARM64 machines.
+  - The distributed wheels: Linux x86-64 with AVX2 (AVX-512 where present), Linux arm64 (any 64-bit ARM, from 0.2.33), Windows x86-64 with AVX2, macOS (Apple silicon; Intel Macs with AVX2).
+  - From source it also builds on other machines with gcc or clang.
 
 ---
 

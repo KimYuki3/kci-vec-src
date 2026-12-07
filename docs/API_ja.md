@@ -6,7 +6,7 @@ KCI-Vec を Python と C から使う方法をまとめます。それぞれの�
 初めての方は、先に [最初の 10 分](quickstart_text_ja.md) をどうぞ。
 
 ```sh
-pip install kci-vec          # Linux x86-64、Windows x86-64、macOS (0.2.16 から)。Python 3.10 以上
+pip install kci-vec          # Linux x86-64 と arm64、Windows x86-64、macOS。Python 3.10 以上
 ```
 
 ソースから組み立てる場合は、このリポジトリの `clients/python` で `pip install .` です (gcc か clang が要ります)。
@@ -204,6 +204,32 @@ index = VectorStoreIndex.from_vector_store(store, embed_model=embed_model)
 - `KciVecVectorStore(words=True)` で作ると、文章の単語も持ちます。`"hybrid"` (ベクトルと単語の両方。`alpha` は 0〜1、1 = ベクトルだけ) と `"text_search"` / `"sparse"` (単語だけ、書かれたとおりに照らす) に答えます。英語が主なら `lang="en"`。`words=True` なしの保管先はこれらを断り、作り方を言います。ほかの探し方は名前を挙げて断ります。(MMR と `words=True` は 0.2.30 から。)
 - 付けた情報の値: 文字列、数、True / False、None。`persist` は手元のフォルダに書きます (`fs=` は使いません)。点数は cosine で、大きいほど近い。
 - 確かめたのは llama-index-core 0.14.26 (Linux、Windows) です。
+
+### Chroma や faiss 向けに書いたコードから使う
+
+import の 1 行を替えるだけで、ほかはそのまま動きます。どの検索も、本当に近いものを取りこぼさずに返します。
+
+```py
+from kci_vec import chroma as chromadb               # 前は: import chromadb
+client = chromadb.PersistentClient(path="./db")      # メモリの中だけなら chromadb.Client()
+col = client.get_or_create_collection("docs", metadata={"hnsw:space": "cosine"})
+col.add(ids=["a", "b"], embeddings=vectors[:2], documents=["赤いりんご", "緑茶"], metadatas=[{"kind": "fruit"}, {"kind": "drink"}])
+res = col.query(query_embeddings=[question_vector], n_results=1, where={"kind": "drink"})
+print(res["ids"][0], res["distances"][0], res["documents"][0])
+```
+
+```py
+from kci_vec import faiss                            # 前は: import faiss
+index = faiss.IndexFlatIP(384)
+index.add(vectors)                                   # float32 [件数, 384]
+D, I = index.search(queries, 10)                     # どちらも [質問の数, 10]。faiss と同じ形
+faiss.write_index(index, "my.index"); index = faiss.read_index("my.index")
+```
+
+- Chroma: `Client` / `PersistentClient`、集まりの関数 `add`・`upsert`・`update`・`query`・`get`・`delete`・`count`・`peek`・`modify`。`where` ($eq $ne $gt $gte $lt $lte $in $nin $contains $and $or) と `where_document` ($contains $not_contains $regex $not_regex) が使えます。距離は Chroma と同じ値です (既定の `l2` は距離の 2 乗、`cosine` は 1 − cosine、`ip` は 1 − 内積)。ベクトルなしの文章には、Chroma と同じく `embedding_function=` が要ります。渡さないときは、Chroma の既定と同じモデル (all-MiniLM-L6-v2) を transformers で読みます。`PersistentClient` のフォルダは kci-vec 独自の形で、chromadb のフォルダとは互いに開けません。`HttpClient` (サーバーにつなぐ口) はありません。
+- faiss: `IndexFlatL2`・`IndexFlatIP`・`IndexFlat`・`IndexIDMap`。`IndexHNSWFlat` / `IndexIVFFlat` も受け付け、平らな索引と同じく取りこぼしのない答えを返します (調整の設定は受け取って使いません)。`add`・`add_with_ids`・`search`・`remove_ids`・`reconstruct`・`reset`・`normalize_L2`・`write_index` / `read_index` (kci-vec 独自のファイル)。`range_search` と圧縮の索引 (PQ、SQ) はありません。
+- どちらも索引とは別にベクトルの写しを持ちます (ベクトルの約 2 倍のメモリ)。足したあとの最初の検索で索引を作ります (10 万件 x 384 次元で約 1.3 秒)。そのあとの追加は、作り直さずに入ります。
+- chromadb 1.5.9 と faiss-cpu 1.16.1 と並べて確かめました。faiss の平らな索引と同じ答えで、Chroma より遠いものを返すことはありません。
 
 ### 自分で作ったベクトルを、番号・文章・付帯情報と一緒に入れる
 
@@ -573,7 +599,7 @@ bm.save("index.bm25.json"); bm = BM25Index.load("index.bm25.json")
 - **元に戻せない操作。** `half_floats()`、`search_only()`、`float_mmap()` のあとは、作り直しや保存ができなくなるものがあります。要るものは先に作って、先に保存してください。
 - **保存したファイルの鍵。** 鍵をなくすと、ファイルは開けません。鍵を取り戻す方法はありません。
 - **動く環境。**
-  - 配っている部品 (wheel): AVX2 のある Linux x86-64 (AVX-512 があれば使う)、AVX2 のある Windows x86-64、macOS (Apple シリコン、AVX2 のある Intel の Mac)。
+  - 配っている部品 (wheel): AVX2 のある Linux x86-64 (AVX-512 があれば使う)、Linux arm64 (64 ビットの ARM ならどれでも。0.2.33 から)、AVX2 のある Windows x86-64、macOS (Apple シリコン、AVX2 のある Intel の Mac)。
   - ソースからなら、ほかの ARM64 の機械でも組み立てられます。
 
 ---

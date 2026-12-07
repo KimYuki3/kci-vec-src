@@ -25,13 +25,13 @@ jobs:
           cat > "$RUNNER_TEMP/whl_tests.sh" <<'EOS'
           set -eo pipefail
           SRC=$1; mkdir /run_t && cd /run_t
-          for f in test_smoke.py test_sparse.py test_hybrid.py test_defaults.py test_filter_large.py test_calibrate.py test_near_equal.py test_knn_graph.py test_score_exact.py test_half_exact.py test_threads.py test_fuzz_defaults.py test_fuzz_sparse.py test_where.py test_cli.py test_text_exact.py; do cp $SRC/clients/python/$f . ; done
+          for f in test_smoke.py test_sparse.py test_hybrid.py test_defaults.py test_filter_large.py test_calibrate.py test_near_equal.py test_knn_graph.py test_score_exact.py test_half_exact.py test_threads.py test_fuzz_defaults.py test_fuzz_sparse.py test_where.py test_cli.py test_text_exact.py test_compat.py; do cp $SRC/clients/python/$f . ; done
           cp $SRC/tools/run_doc_code.py $SRC/docs/API.md .
           python -c "import kci_vec, platform; print(platform.machine(), kci_vec.__file__)"
           for t in test_smoke.py test_sparse.py test_hybrid.py; do python $t | tail -3; done
           python test_defaults.py > defaults.out || { cat defaults.out; exit 1; }
           tail -1 defaults.out
-          for t in test_filter_large.py test_calibrate.py test_near_equal.py test_knn_graph.py test_score_exact.py test_half_exact.py test_threads.py test_fuzz_defaults.py test_fuzz_sparse.py test_where.py test_cli.py test_text_exact.py; do python $t > t.out || { cat t.out; exit 1; }; tail -1 t.out; done
+          for t in test_filter_large.py test_calibrate.py test_near_equal.py test_knn_graph.py test_score_exact.py test_half_exact.py test_threads.py test_fuzz_defaults.py test_fuzz_sparse.py test_where.py test_cli.py test_text_exact.py test_compat.py; do python $t > t.out || { cat t.out; exit 1; }; tail -1 t.out; done
           python run_doc_code.py API.md notext | tail -6
           python -c "from kci_vec.text import TextIndex; ix = TextIndex('en', mode='sparse', sparse='bm25', verbose=False); ix.add(['paid leave is ten days', 'expenses close at month end']); print(ix.search('how many days of leave', k=1)[0].text)"
           EOS

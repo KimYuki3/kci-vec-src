@@ -37,7 +37,8 @@ w = KciVec.load("index.kv", key=b"secret")
   ```
 - Texts instead of vectors (`kci_vec.text.TextIndex`, experimental): hand over texts and ask in words; fields beside the
   texts (`where=`), ids as strings, your own vectors with texts (`dense="vectors"`). Parts for LangChain
-  (`kci_vec.langchain.KciVecStore`) and LlamaIndex (`kci_vec.llamaindex.KciVecVectorStore`).
+  (`kci_vec.langchain.KciVecStore`) and LlamaIndex (`kci_vec.llamaindex.KciVecVectorStore`). Code written for
+  Chroma or faiss runs by changing the import: `from kci_vec import chroma as chromadb`, `from kci_vec import faiss`.
 - Without writing code: `kci-vec add my_index my_folder` puts the files of a folder in (text, Word, PowerPoint, Excel;
   PDF with `pypdf`), `kci-vec search my_index "paid leave days"` asks. The same as `python -m kci_vec`.
 - Tests without a model: `KCI_VEC_LIB=/path/libkci_vec.so python clients/python/test_smoke.py`, `test_hybrid.py`.

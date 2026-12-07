@@ -21,6 +21,7 @@ item (the exact answer, nothing is missed); a search by words answers the items 
 | vectors already made, with ids, texts, fields | Python | `TextIndex(mode="dense", dense="vectors")` | D |
 | vectors already made, with ids, texts, fields | Node.js | `Store` | F |
 | vectors only, whole-number ids, fine control | Python / Node.js | `KciVec` | E / H |
+| code already written for Chroma (`chromadb`) or faiss | Python | `from kci_vec import chroma as chromadb` / `from kci_vec import faiss`: change the import only, the rest stays | - |
 
 Install: `pip install kci-vec` (Windows x64, Linux x64, macOS: no compiler needed) or `npm install kci-vec`
 (Windows x64, Linux x64, macOS on Apple silicon: no compiler needed; elsewhere it builds with gcc / cc).
