@@ -7,7 +7,7 @@ name = "kci-vec"
 version = "0.2.35"
 description = "Embedded vector search — in-process, int8, optional AES-256 encryption at rest, no server"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Yukihiro Kimura" }]
 keywords = ["vector-search", "ann", "hnsw", "int8", "embedded", "rag", "encrypted", "on-device"]

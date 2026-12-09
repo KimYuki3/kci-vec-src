@@ -1,0 +1,152 @@
+# Release: build the five wheels on GitHub's machines, test each installed wheel, and (only when asked) publish them to
+# PyPI by Trusted Publishing, which also attaches provenance (where and from which commit each file was built).
+#   gh workflow run release.yml --ref v0.2.36                     build and test only
+#   gh workflow run release.yml --ref v0.2.36 -f publish=true     ... then publish to PyPI
+# Linux wheels are built in the manylinux_2_28 images (glibc 2.28: RHEL 8, Ubuntu 20.04 and later) and also tested on
+# Rocky Linux 8, the oldest system they claim.
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: publish the wheels to PyPI after every test passed
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: build in manylinux_2_28
+        run: |
+          set -eo pipefail
+          mkdir -p "$RUNNER_TEMP/whl"
+          docker run --rm -e ARCH=${{ matrix.arch }} -v "$PWD":/src:ro -v "$RUNNER_TEMP/whl":/out quay.io/pypa/manylinux_2_28_${{ matrix.arch }} bash -c '
+            set -eo pipefail
+            gcc --version | sed -n 1p; ldd --version | sed -n 1p
+            cp -r /src /w; cd /w
+            P=clients/python/kci_vec; rm -f $P/*.so $P/*.dll $P/*.dylib
+            if [ "$ARCH" = x86_64 ]; then
+              F="-O3 -fno-strict-aliasing -std=gnu11 -shared -fPIC -mtune=generic -maes -mpclmul"
+              X2="-mavx2 -mfma -mbmi -mbmi2 -mpopcnt -mf16c"
+              gcc $F $X2 kci_vec.c -o $P/libkci_vec_avx2.so -lpthread -lm
+              gcc $F $X2 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -mprefer-vector-width=256 kci_vec.c -o $P/libkci_vec_avx512.so -lpthread -lm
+              gcc $F $X2 kci_sparse.c -o $P/libkci_sparse.so -lpthread -lm
+            else
+              F="-O3 -fno-strict-aliasing -std=gnu11 -shared -fPIC -march=armv8-a"
+              gcc $F kci_vec.c -o $P/libkci_vec.so -lpthread -lm
+              gcc $F kci_sparse.c -o $P/libkci_sparse.so -lpthread -lm
+            fi
+            strip --strip-unneeded $P/*.so
+            echo "exported kci_vec_* symbols: $(nm -D $(ls $P/libkci_vec*.so | head -1) | grep -c " T kci_vec_")"
+            echo "newest glibc symbol: $(objdump -T $P/*.so | grep -o "GLIBC_[0-9.]*" | sort -t. -k2,2n -k3,3n -u | tail -1)"
+            PY=/opt/python/cp312-cp312/bin/python
+            $PY -m pip -q install -U "setuptools>=68" wheel
+            cd clients/python && rm -rf build *.egg-info && KCI_VEC_PREBUILT=1 $PY setup.py -q bdist_wheel --plat-name manylinux_2_28_$ARCH -d /out
+            ls -la /out; sha256sum /out/*.whl
+          '
+      - name: tests against the installed wheel (Rocky Linux 8, glibc 2.28, Python 3.11)
+        run: |
+          docker run --rm -v "$PWD":/src:ro -v "$RUNNER_TEMP/whl":/whl:ro rockylinux:8 bash -c '
+            set -eo pipefail
+            dnf -q -y install python3.11 python3.11-pip >/dev/null
+            python3.11 -m venv /t && . /t/bin/activate && pip -q install /whl/*.whl
+            bash /src/tools/wheel_tests.sh /src'
+      - name: tests against the installed wheel (python:3.13, Debian)
+        run: |
+          docker run --rm -v "$PWD":/src:ro -v "$RUNNER_TEMP/whl":/whl:ro python:3.13 bash -c '
+            set -eo pipefail
+            python -m venv /t && . /t/bin/activate && pip -q install /whl/*.whl
+            bash /src/tools/wheel_tests.sh /src'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/whl/*.whl
+          retention-days: 30
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
+      - name: wheel
+        run: |
+          gcc --version | sed -n 1p
+          sh tools/build_wheel_win.sh "$RUNNER_TEMP/whl"
+      - name: tests against the installed wheel
+        run: |
+          set -eo pipefail
+          python -m venv "$RUNNER_TEMP/t"
+          "$RUNNER_TEMP/t/Scripts/python.exe" -m pip -q install "$RUNNER_TEMP"/whl/dist/*.whl
+          PATH="$RUNNER_TEMP/t/Scripts:$PATH" PYTHONUTF8=1 bash tools/wheel_tests.sh "$PWD"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-windows
+          path: ${{ runner.temp }}/whl/dist/*.whl
+          retention-days: 30
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]        # arm64, x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: wheel
+        run: sh tools/build_wheel_mac.sh "$RUNNER_TEMP/whl"
+      - name: tests against the installed wheel
+        run: |
+          set -eo pipefail
+          python -m venv "$RUNNER_TEMP/t" && . "$RUNNER_TEMP/t/bin/activate"
+          pip -q install "$RUNNER_TEMP"/whl/dist/*.whl
+          bash tools/wheel_tests.sh "$PWD"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.os }}
+          path: ${{ runner.temp }}/whl/dist/*.whl
+          retention-days: 30
+
+  publish:
+    if: ${{ inputs.publish }}
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/kci-vec/
+    permissions:
+      id-token: write          # Trusted Publishing: no stored token
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist && sha256sum dist/*.whl
+      - uses: pypa/gh-action-pypi-publish@release/v1
