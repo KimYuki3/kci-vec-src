@@ -1587,13 +1587,41 @@ int kci_hybrid_mix(const uint64_t *const *lists, const float *const *scores, con
 #ifdef _WIN32
 #define sp_fseek _fseeki64
 #define sp_ftell _ftelli64
+/* Windows: a file name that is valid UTF-8 is opened as UTF-8 (wide-char calls); any other name as before */
+static wchar_t *sp_wname(const char *p){
+    UINT cp = CP_UTF8; DWORD fl = MB_ERR_INVALID_CHARS;
+    int n = MultiByteToWideChar(cp, fl, p, -1, NULL, 0);
+    if (n <= 0){ cp = CP_ACP; fl = 0; n = MultiByteToWideChar(cp, fl, p, -1, NULL, 0); if (n <= 0) return NULL; }
+    wchar_t *w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (w && MultiByteToWideChar(cp, fl, p, -1, w, n) <= 0){ free(w); w = NULL; }
+    return w;
+}
+static FILE *sp_fopen(const char *p, const char *mode){
+    wchar_t wm[8]; size_t i = 0; for (; mode[i] && i < 7; i++) wm[i] = (wchar_t)(unsigned char)mode[i]; wm[i] = 0;
+    wchar_t *w = sp_wname(p); FILE *f = w ? _wfopen(w, wm) : NULL; free(w); return f;
+}
+static int sp_remove(const char *p){ wchar_t *w = sp_wname(p); int r = w ? _wremove(w) : -1; free(w); return r; }
 static int sp_replace_file(const char *from, const char *to){
-    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+    wchar_t *wf = sp_wname(from), *wt = sp_wname(to);
+    int r = (wf && wt && MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ? 0 : -1;
+    free(wf); free(wt); return r;
 }
 #else
 #define sp_fseek fseeko
 #define sp_ftell ftello
-static int sp_replace_file(const char *from, const char *to){ return rename(from, to); }
+#define sp_fopen fopen
+#define sp_remove remove
+#include <fcntl.h>
+static int sp_replace_file(const char *from, const char *to){
+    if (rename(from, to) != 0) return -1;
+    const char *sl = strrchr(to, '/'); char dir[4096];
+    if (!sl){ dir[0] = '.'; dir[1] = 0; }
+    else if (sl == to){ dir[0] = '/'; dir[1] = 0; }
+    else { size_t n = (size_t)(sl - to); if (n >= sizeof dir) return 0; memcpy(dir, to, n); dir[n] = 0; }
+    int fd = open(dir, O_RDONLY);
+    if (fd >= 0){ (void)fsync(fd); close(fd); }
+    return 0;
+}
 #endif
 
 typedef struct { FILE *f; int enc; KvAes aes; KvCmac mac; uint64_t piece; uint8_t *tmp; } SpIO;
@@ -1669,7 +1697,7 @@ int kci_sparse_save(const KciSparse *s, const char *path, const uint8_t *key, in
     }
     char tmp[1100];
     if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp){ free(io.tmp); return -1; }
-    io.f = fopen(tmp, "wb");
+    io.f = sp_fopen(tmp, "wb");
     if (!io.f){ free(io.tmp); return -1; }
     uint32_t dim = s->dim;
     uint64_t ctot = s->norows ? s->coff[s->n] : 0;
@@ -1699,10 +1727,11 @@ int kci_sparse_save(const KciSparse *s, const char *path, const uint8_t *key, in
     if (knn) ok = ok && sp_wr(&io, s->nbr, (uint64_t)s->nknn_rows * (uint64_t)s->nknn * 4) == 0;
     if (s->norows) ok = ok && sp_wr(&io, s->coff, ((uint64_t)s->n + 1) * 8) == 0 && sp_wr(&io, s->crow, ctot * 2) == 0;
     if (ok && io.enc){ uint8_t tag[16]; kv_cmac_final(&io.mac, tag); ok = fwrite(tag, 1, 16, io.f) == 16; }
+    if (ok && (fflush(io.f) != 0 || fsync(fileno(io.f)) != 0)) ok = 0;
     if (fclose(io.f) != 0) ok = 0;
     free(io.tmp); memset(&io, 0, sizeof io);
-    if (!ok){ remove(tmp); return -1; }
-    if (sp_replace_file(tmp, path) != 0){ remove(tmp); return -1; }
+    if (!ok){ sp_remove(tmp); return -1; }
+    if (sp_replace_file(tmp, path) != 0){ sp_remove(tmp); return -1; }
     return 0;
 }
 
@@ -1842,7 +1871,7 @@ KciSparse *kci_sparse_load(const char *path, const uint8_t *key, int keylen){
     if (!path || (key && keylen <= 0) || (!key && keylen != 0)) return NULL;
     SpIO io; memset(&io, 0, sizeof io);
     KciSparse *s = NULL; int ok = 0;
-    io.f = fopen(path, "rb");
+    io.f = sp_fopen(path, "rb");
     if (!io.f) return NULL;
     uint8_t magic[8], salt[16], kc[16]; uint32_t h32[8]; uint64_t h64[6];
     do {

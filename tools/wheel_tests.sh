@@ -5,7 +5,7 @@ set -eo pipefail
 SRC=$1; T=$(mktemp -d); cd "$T"
 for f in test_smoke.py test_sparse.py test_hybrid.py test_defaults.py test_filter_large.py test_calibrate.py test_near_equal.py \
          test_knn_graph.py test_score_exact.py test_half_exact.py test_threads.py test_fuzz_defaults.py test_fuzz_sparse.py \
-         test_where.py test_cli.py test_text_exact.py test_compat.py; do
+         test_where.py test_cli.py test_text_exact.py test_compat.py test_bridge.py; do
   sed -e 's/^sys\.path\.insert([^;]*); *//' -e '/^sys\.path\.insert/d' "$SRC/clients/python/$f" > "$f"
 done
 cp "$SRC/tools/run_doc_code.py" "$SRC/docs/API.md" .

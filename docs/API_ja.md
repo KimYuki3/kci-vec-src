@@ -497,6 +497,9 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | `set_probe_gap(gap, min_probe=8)` | 区分け方式: 上位 `nprobe` 個のかたまりのうち、いちばん近いものとの点数の差が `gap` 以内のものだけを調べる (少なくとも `min_probe` 個)。0 = 使わない |
 | `set_rerank("float" \| "int8")` | 区分け方式: 候補の並べ直しに float (正確、既定) を使うか、int8 (4 分の 1 の大きさ) を使うか。グラフ方式では、代わりに `search` に `rerank_n=0` を渡す |
 | `set_qg_exact(on=True)` | 量子化グラフ: 見積もりを通った候補を、結果に入れる前にもう一段確かめる。次元の高いデータで試す。既定は使わない |
+| `set_qg_slack(slack=0.005)` | `set_qg_exact` と一緒に: 見積もりが境目を `slack` まで越えた候補も確かめる。0 = 使わない (既定)、0.1 まで |
+| `set_qg_stop(n=0)` | `set_qg_exact` と一緒に: 次の候補が、見つけた中の `n` 番目より遠くなったら探すのを終える (`n` は `ef` より小さく)。0 = 使わない (既定) |
+| `set_rerank_band(band=16)` | `set_qg_exact` と一緒に: 正確な読み直しを k 位の前後 `band` 位の候補だけにする。0 = 使わない (既定)、64 まで、`k > band` のときに効く |
 | `unique = True` | `dedup=True` の索引で、結果を「違うベクトルごとに 1 件」にする |
 
 ### 探す
@@ -536,6 +539,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | `learn(queries, answers, nclusters=0, list_cap=0, threads=0, pack=False)` | 質問の見本 [nq, dim] と、それぞれの正解の番号 [nq, 件数] から学ぶ。作った索引と `rerank > 0` が要る。答えがどれだけ一部のベクトルに集まっているかの割合を返す。`build` と `compact` で消え、保存されない |
 | `search_learned(query, k=10, nclusters=4, per_list=1000, ef=0, ...)` | 学んだものを使って探す。`ef` が 0 より大きいと、グラフでの検索と組み合わせる |
 | `vote_set(answers)`、`vote_short(ids, rows)`、`search_voted(query, voters, k=10, ...)` | 答えが一部に集まらないデータ向けの別の形 |
+| `bridge(queries, answers, k=0, ef=0, per_node=0, passes=2, threads=0)` | 入れたベクトルと種類の違う質問 (文章で画像を探すなど) のために: 質問の見本 [nq, dim] と、それぞれの本当の答えの番号 [nq, 件数] (近い順) を渡すと、探して取りこぼした答えへの枝がグラフに足される。cosine の索引で、`build()` のあとに呼ぶ。呼んだあと `build_qg()` をもう一度。索引と一緒に保存される。`build` と `compact` は枝なしのグラフを作り直す。足した枝の数を返す |
 
 ---
 
@@ -633,7 +637,7 @@ kci_vec_free(v);
 |---|---|
 | 作る・足す | `kci_vec_new`、`kci_vec_new_l2`、`kci_vec_new_ip`、`kci_vec_free`、`kci_vec_reserve`、`kci_vec_add`、`kci_vec_add_i8`、`kci_vec_keep_float`、`kci_vec_set_params`、`kci_vec_set_dedup`、`kci_vec_set_ip_centre` |
 | グラフ | `kci_vec_build`、`kci_vec_build_fast`、`kci_vec_search` (たまに探すとき)、`kci_vec_searcher_new` / `_free`、`kci_vec_search_r`、`kci_vec_search_rerank`、`kci_vec_search_filtered`、`kci_vec_searcher_set_eps`、`kci_vec_searcher_set_unique` |
-| 量子化グラフ | `kci_vec_build_qg`、`kci_vec_build_qg_ex`、`kci_vec_build_qg_gate`、`kci_vec_build_qg_res`、`kci_vec_qg_bytes`、`kci_vec_searcher_set_qg`、`kci_vec_searcher_set_qg_exact` |
+| 量子化グラフ | `kci_vec_build_qg`、`kci_vec_build_qg_ex`、`kci_vec_build_qg_gate`、`kci_vec_build_qg_res`、`kci_vec_qg_bytes`、`kci_vec_searcher_set_qg`、`kci_vec_searcher_set_qg_exact`、`kci_vec_searcher_set_qg_slack`、`kci_vec_searcher_set_qg_stop`、`kci_vec_searcher_set_rerank_band` |
 | 区分け方式 | `kci_vec_build_ivf`、`kci_vec_build_ivf_ex`、`kci_vec_build_ivf_p` (すべての設定)、`kci_vec_set_ivf_codes`、`kci_vec_set_ivf_training`、`kci_vec_search_ivf`、`kci_vec_search_ivf_filtered`、`kci_vec_searcher_set_probe_gap`、`kci_vec_searcher_set_rerank_int8` |
 | 正確な答え | `kci_vec_search_exact`、`kci_vec_search_exact_filtered`、`kci_vec_score_exact` (0.2.25)、`kci_vec_filter_id_bits`、`kci_vec_set_exact` / `kci_vec_get_exact` (on にすると `kci_vec_search`・`_search_r`・`_search_rerank`・`_search_filtered`、0.2.24 からは `_search_ivf`・`_search_ivf_filtered`・`_search_learned`・`_search_voted`・`_search_voted_short` も正確な答えを返す。off (既定) は索引の探し方)、`kci_vec_exact_by_proof`、`kci_vec_exact_short`、`kci_vec_exact_short_if`、`kci_vec_exact_short_m` |
 | 全部の点の近い点の一覧 | `kci_vec_knn_graph` (0.2.26。幅 0 = 既定の 3200、負の値 = 取りこぼしなし) |
@@ -643,7 +647,7 @@ kci_vec_free(v);
 | 保存・読み込み | `kci_vec_save`、`kci_vec_load`、`kci_vec_save_ex` / `kci_vec_load_ex` (`KCI_VEC_SAVE_NO_FLOAT`、`KCI_VEC_SAVE_RAW_KEY`) |
 | 読むだけの共有 | `kci_vec_image_save`、`kci_vec_attach`、`kci_vec_attach_mem`、`kci_vec_thaw` |
 | 探すだけの索引 | `kci_vec_search_only` |
-| 質問の見本から学ぶ (実験的) | `kci_vec_learn`、`kci_vec_learn_pack`、`kci_vec_has_learned`、`kci_vec_search_learned`、`kci_vec_searcher_set_learned_seeds` / `_pages` / `_hot`、`kci_vec_vote_set`、`kci_vec_vote_short`、`kci_vec_search_voted`、`kci_vec_search_voted_short` |
+| 質問の見本から学ぶ (実験的) | `kci_vec_bridge`、`kci_vec_learn`、`kci_vec_learn_pack`、`kci_vec_has_learned`、`kci_vec_search_learned`、`kci_vec_searcher_set_learned_seeds` / `_pages` / `_hot`、`kci_vec_vote_set`、`kci_vec_vote_short`、`kci_vec_search_voted`、`kci_vec_search_voted_short` |
 | メモリ | `kci_vec_protect` (ベクトルの置き場をコアダンプとスワップに出さないよう OS に頼む。できる範囲で)、`kci_vec_plain_bytes` |
 | 情報 | `kci_vec_count`、`kci_vec_dim`、`kci_vec_is_built`、`kci_vec_metric`、`kci_vec_is_l2`、`kci_vec_dup_stats` |
 

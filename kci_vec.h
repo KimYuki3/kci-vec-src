@@ -250,6 +250,16 @@ int kci_vec_searcher_set_eps(KciVecSearcher *s, float eps);
  * dropped by kci_vec_insert, kci_vec_compact and kci_vec_build (build it again after). Returns 0, or -1 (no graph,
  * bad args, out of memory). */
 int kci_vec_build_qg(KciVec *v, int dims_per_code, int threads);
+/* Bridges for queries unlike the rows (text asking for images...). queries: nq x dim floats of the kind the index
+ * will be asked; answers: nq x per_query ids of their true nearest rows, nearest first. Each query is searched at
+ * width ef (0 = k/2; it may be below k); every one of its
+ * first k answers the walk did not keep gets a layer-0 edge from the kept row nearest to it, at most per_node such
+ * edges a row (1..2M; 0 = M). k 0 = per_query. Cosine indexes only, after kci_vec_build; drops the quantized graph
+ * (build it again). A second call adds what the first left. out_stats (6, or NULL): edges wanted, distinct, added
+ * in free room, added in place of an edge, not added, rows left unreachable. Saved with the index; kci_vec_compact
+ * and kci_vec_build make a graph without them. Returns 0, or -1. */
+int kci_vec_bridge(KciVec *v, const float *queries, uint32_t nq, const uint64_t *answers, int per_query, int k, int ef,
+                   int per_node, int threads, uint64_t *out_stats);
 /* The same with the neighbours' codes over the top code_dims principal directions only (even, 8..dim-1; 0 = all
  * dimensions, as kci_vec_build_qg). A smaller block per node: less memory and a cheaper hop, coarser estimates.
  * Returns 0, or -1 (as kci_vec_build_qg, or a bad code_dims). */
@@ -283,6 +293,18 @@ int kci_vec_searcher_set_qg(KciVecSearcher *s, int on);
  * instead (the code_dims coordinates, code_dims bytes a row; the graph keeps them, count x code_dims bytes).
  * Without code_dims, 2 is the same as 1. */
 int kci_vec_searcher_set_qg_exact(KciVecSearcher *s, int on);
+/* With kci_vec_searcher_set_qg_exact on: end the walk when the next candidate is farther than the n-th best row
+ * found (n < ef), while the result set still keeps ef rows. 0 = off (the default), at most 4096; n >= ef has no
+ * effect. Returns 0, or -1. */
+int kci_vec_searcher_set_qg_stop(KciVecSearcher *s, int n);
+/* With kci_vec_searcher_set_qg_exact on: neighbours whose estimate is up to `slack` (cosine units) beyond the
+ * bound are also scored with their int8 rows, which then decide. 0 = off (the default), at most 0.1. Returns 0,
+ * or -1. */
+int kci_vec_searcher_set_qg_slack(KciVecSearcher *s, float slack);
+/* With kci_vec_searcher_set_qg_exact on: the float pass reads only the candidates within `band` ranks of the k-th;
+ * the ones above keep their int8 order. 0 = off (every candidate is read in floats, the default), 1..64, and only
+ * when k > band. The answers can differ where int8 misorders rows more than band ranks apart. Returns 0, or -1. */
+int kci_vec_searcher_set_rerank_band(KciVecSearcher *s, int band);
 /* Search the lists: score the centroids, scan the best `nprobe` lists with the 4-bit tables, keep the best
  * `rerank_n` and re-score them with the float vectors. Scores are cosine. Returns the hit count, or -1 if the
  * index has no lists. */

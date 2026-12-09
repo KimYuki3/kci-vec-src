@@ -121,6 +121,40 @@ int main(void){
           double e1i = recall(s, 0, 20, 0.0f, 1, &bad); CHECK(bad==0, "qg exact int8 bad %d", bad);
           g_rr = K + K/10; double e1n = recall(s, 1, 100, 0.0f, 1, &bad); g_rr = 0; CHECK(bad==0, "qg exact narrow bad %d", bad);
           double x_rr = recall(s, 1, 100, 0.0f, 1, &bad);
+          { CHECK(kci_vec_searcher_set_rerank_band(NULL, 4)==-1 && kci_vec_searcher_set_rerank_band(s, -1)==-1 && kci_vec_searcher_set_rerank_band(s, 65)==-1, "rerank_band refusals");
+            CHECK(kci_vec_searcher_set_rerank_band(s, 4)==0, "rerank_band 4");
+            double b_rr = recall(s, 1, 100, 0.0f, 1, NULL), b_k = recall(s, 1, K, 0.0f, 1, NULL); int wrong=0;
+            uint64_t ids[K]; float sc[K];
+            for(int q=0;q<NQ;q++){ int n=kci_vec_search_rerank(s, qry+q*D, K, 100, 100, ids, sc); if(n!=K){ wrong++; continue; }
+                for(int a=0;a<n;a++){ float c=0; for(int d=0;d<D;d++) c+=qry[q*D+d]*base[ids[a]*D+d];
+                    if(!(sc[a]==sc[a]) || fabsf(c-sc[a])>0.02f) wrong++;
+                    if(a && sc[a]>sc[a-1]+1e-6f) wrong++;
+                    for(int b2=0;b2<a;b2++) if(ids[b2]==ids[a]) wrong++; } }
+            CHECK(wrong==0, "dp %d: rerank band: %d bad results", dp, wrong);
+            printf("qg dp %d     ef100 float pass on ranks K-4..K+4: %.4f (all rows %.4f); ef K: %.4f\n", dp, b_rr, x_rr, b_k);
+            CHECK(b_rr >= x_rr-0.01, "dp %d: rerank band %.4f below the full float pass %.4f", dp, b_rr, x_rr);
+            CHECK(kci_vec_searcher_set_rerank_band(s, K)==0, "rerank_band K");                 /* band >= k: not used */
+            double b_off = recall(s, 1, 100, 0.0f, 1, &bad); CHECK(bad==0 && b_off==x_rr, "dp %d: band >= k must be the full pass: %.4f vs %.4f", dp, b_off, x_rr);
+            CHECK(kci_vec_searcher_set_rerank_band(s, 0)==0, "rerank_band off before the slack test");
+            CHECK(kci_vec_searcher_set_qg_slack(NULL, 0.01f)==-1 && kci_vec_searcher_set_qg_slack(s, -0.01f)==-1 && kci_vec_searcher_set_qg_slack(s, 0.2f)==-1, "qg_slack refusals");
+            CHECK(kci_vec_searcher_set_qg_slack(s, 0.02f)==0, "qg_slack on");
+            { double s20 = recall(s, 1, 20, 0.0f, 1, &bad); CHECK(bad==0, "qg slack bad %d", bad);
+              printf("qg dp %d     ef20 with slack 0.02: %.4f (without %.4f)\n", dp, s20, e1);
+              CHECK(s20 >= e1-0.005, "dp %d: slack lowered the recall: %.4f vs %.4f", dp, s20, e1); }
+            CHECK(kci_vec_searcher_set_qg_stop(NULL, 5)==-1 && kci_vec_searcher_set_qg_stop(s, -1)==-1 && kci_vec_searcher_set_qg_stop(s, 5000)==-1, "qg_stop refusals");
+            { double f100 = recall(s, 1, 100, 0.0f, 1, &bad), f30 = recall(s, 1, 30, 0.0f, 1, &bad);
+              CHECK(kci_vec_searcher_set_qg_stop(s, 30)==0, "qg_stop 30");
+              double p100 = recall(s, 1, 100, 0.0f, 1, &bad); CHECK(bad==0, "qg stop bad %d", bad);
+              printf("qg dp %d     ef100 stopping at the 30th best: %.4f (full walk %.4f, ef 30 %.4f)\n", dp, p100, f100, f30);
+              CHECK(p100 <= f100+0.01 && p100 >= f30-0.01, "dp %d: qg_stop 30: %.4f, the full walk %.4f, ef 30 %.4f", dp, p100, f100, f30);
+              CHECK(kci_vec_searcher_set_qg_stop(s, 100)==0, "qg_stop 100");
+              double q100 = recall(s, 1, 100, 0.0f, 1, &bad); CHECK(bad==0 && q100==f100, "dp %d: qg_stop >= ef: %.4f vs %.4f", dp, q100, f100);
+              CHECK(kci_vec_searcher_set_qg_stop(s, 0)==0, "qg_stop off");
+              q100 = recall(s, 1, 100, 0.0f, 1, &bad); CHECK(bad==0 && q100==f100, "dp %d: qg_stop off: %.4f vs %.4f", dp, q100, f100); }
+            CHECK(kci_vec_searcher_set_qg_slack(s, 0.0f)==0, "qg_slack off");
+            { double s0 = recall(s, 1, 20, 0.0f, 1, &bad); CHECK(bad==0 && s0==e1, "dp %d: slack off: %.4f vs %.4f", dp, s0, e1); }
+            CHECK(kci_vec_searcher_set_rerank_band(s, 0)==0, "rerank_band off");
+            b_off = recall(s, 1, 100, 0.0f, 1, &bad); CHECK(bad==0 && b_off==x_rr, "dp %d: band off: %.4f vs %.4f", dp, b_off, x_rr); }
           CHECK(kci_vec_searcher_set_qg_exact(s, 0)==0, "set_qg_exact off");
           double e2 = recall(s, 1, 20, 0.0f, 1, &bad);
           printf("qg dp %d     ef20 rerank: estimates %.4f, int8 in the set %.4f (int8 only %.4f); ef100 %.4f, narrow %.4f\n", dp, e0, e1, e1i, x_rr, e1n);

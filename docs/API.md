@@ -502,6 +502,9 @@ Which values suit depends on the data. Decide while measuring recall.
 | `set_probe_gap(gap, min_probe=8)` | lists: of the best `nprobe` partitions, scan only those whose score is within `gap` of the nearest one's (at least `min_probe`). 0 = off |
 | `set_rerank("float" \| "int8")` | lists: score the candidates with the floats (exact, default) or with int8 rows (a quarter of the size). For the graph, pass `rerank_n=0` to `search` instead |
 | `set_qg_exact(on=True)` | quantized graph: check the candidates that pass the estimate once more before they enter the result. Worth trying on high-dimensional data. Off by default |
+| `set_qg_slack(slack=0.005)` | with `set_qg_exact`: also check the candidates whose estimate is up to `slack` beyond the limit. 0 = off (default), at most 0.1 |
+| `set_qg_stop(n=0)` | with `set_qg_exact`: end the search when the next candidate is farther than the `n`-th best found (`n` below `ef`). 0 = off (default) |
+| `set_rerank_band(band=16)` | with `set_qg_exact`: the exact pass reads only the candidates within `band` ranks of the k-th. 0 = off (default), up to 64, used when `k > band` |
 | `unique = True` | on a `dedup=True` index: one result per distinct vector |
 
 ### Searching
@@ -541,6 +544,7 @@ You give a sample of real queries and their right answers. Experimental: the arg
 | `learn(queries, answers, nclusters=0, list_cap=0, threads=0, pack=False)` | learns from a query sample [nq, dim] and the numbers of each query's answers [nq, count]. Needs a built index and `rerank > 0`. Returns how far the answers concentrate on few vectors. Dropped by `build` and `compact`; not saved |
 | `search_learned(query, k=10, nclusters=4, per_list=1000, ef=0, ...)` | search with what was learned. With `ef` above 0 it is combined with the graph search |
 | `vote_set(answers)`, `vote_short(ids, rows)`, `search_voted(query, voters, k=10, ...)` | another form, for data whose answers do not concentrate |
+| `bridge(queries, answers, k=0, ef=0, per_node=0, passes=2, threads=0)` | for queries of another kind than the stored vectors (text asking for images, ...): from a query sample [nq, dim] and the ids of each query's true answers [nq, count], nearest first, the graph gets edges to the answers a search missed. Cosine indexes, after `build()`; call `build_qg()` again after it. Saved with the index; `build` and `compact` make a graph without them. Returns the number of edges added |
 
 ---
 
@@ -638,7 +642,7 @@ Return values:
 |---|---|
 | Create, add | `kci_vec_new`, `kci_vec_new_l2`, `kci_vec_new_ip`, `kci_vec_free`, `kci_vec_reserve`, `kci_vec_add`, `kci_vec_add_i8`, `kci_vec_keep_float`, `kci_vec_set_params`, `kci_vec_set_dedup`, `kci_vec_set_ip_centre` |
 | Graph | `kci_vec_build`, `kci_vec_build_fast`, `kci_vec_search` (for the occasional search), `kci_vec_searcher_new` / `_free`, `kci_vec_search_r`, `kci_vec_search_rerank`, `kci_vec_search_filtered`, `kci_vec_searcher_set_eps`, `kci_vec_searcher_set_unique` |
-| Quantized graph | `kci_vec_build_qg`, `kci_vec_build_qg_ex`, `kci_vec_build_qg_gate`, `kci_vec_build_qg_res`, `kci_vec_qg_bytes`, `kci_vec_searcher_set_qg`, `kci_vec_searcher_set_qg_exact` |
+| Quantized graph | `kci_vec_build_qg`, `kci_vec_build_qg_ex`, `kci_vec_build_qg_gate`, `kci_vec_build_qg_res`, `kci_vec_qg_bytes`, `kci_vec_searcher_set_qg`, `kci_vec_searcher_set_qg_exact`, `kci_vec_searcher_set_qg_slack`, `kci_vec_searcher_set_qg_stop`, `kci_vec_searcher_set_rerank_band` |
 | Partitioned lists | `kci_vec_build_ivf`, `kci_vec_build_ivf_ex`, `kci_vec_build_ivf_p` (every setting), `kci_vec_set_ivf_codes`, `kci_vec_set_ivf_training`, `kci_vec_search_ivf`, `kci_vec_search_ivf_filtered`, `kci_vec_searcher_set_probe_gap`, `kci_vec_searcher_set_rerank_int8` |
 | Exact answers | `kci_vec_search_exact`, `kci_vec_search_exact_filtered`, `kci_vec_score_exact` (0.2.25), `kci_vec_filter_id_bits`, `kci_vec_set_exact` / `kci_vec_get_exact` (on: `kci_vec_search`, `_search_r`, `_search_rerank`, `_search_filtered`, and since 0.2.24 `_search_ivf`, `_search_ivf_filtered`, `_search_learned`, `_search_voted` and `_search_voted_short` return the exact answer; off, the default: the index's own search), `kci_vec_exact_by_proof`, `kci_vec_exact_short`, `kci_vec_exact_short_if`, `kci_vec_exact_short_m` |
 | The nearest neighbours of every vector | `kci_vec_knn_graph` (0.2.26; width 0 = the default 3200, negative = exact) |
@@ -648,7 +652,7 @@ Return values:
 | Save, load | `kci_vec_save`, `kci_vec_load`, `kci_vec_save_ex` / `kci_vec_load_ex` (`KCI_VEC_SAVE_NO_FLOAT`, `KCI_VEC_SAVE_RAW_KEY`) |
 | Read-only sharing | `kci_vec_image_save`, `kci_vec_attach`, `kci_vec_attach_mem`, `kci_vec_thaw` |
 | Search-only index | `kci_vec_search_only` |
-| Learning from a query sample (experimental) | `kci_vec_learn`, `kci_vec_learn_pack`, `kci_vec_has_learned`, `kci_vec_search_learned`, `kci_vec_searcher_set_learned_seeds` / `_pages` / `_hot`, `kci_vec_vote_set`, `kci_vec_vote_short`, `kci_vec_search_voted`, `kci_vec_search_voted_short` |
+| Learning from a query sample (experimental) | `kci_vec_bridge`, `kci_vec_learn`, `kci_vec_learn_pack`, `kci_vec_has_learned`, `kci_vec_search_learned`, `kci_vec_searcher_set_learned_seeds` / `_pages` / `_hot`, `kci_vec_vote_set`, `kci_vec_vote_short`, `kci_vec_search_voted`, `kci_vec_search_voted_short` |
 | Memory | `kci_vec_protect` (asks the OS to keep the vectors out of core dumps and swap, as far as it can), `kci_vec_plain_bytes` |
 | Information | `kci_vec_count`, `kci_vec_dim`, `kci_vec_is_built`, `kci_vec_metric`, `kci_vec_is_l2`, `kci_vec_dup_stats` |
 

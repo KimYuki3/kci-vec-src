@@ -124,6 +124,12 @@ def _bind(lib):
         s.kci_vec_build_qg_gate.restype = C.c_int; s.kci_vec_build_qg_gate.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_int]
     if hasattr(s, "kci_vec_searcher_set_qg_exact"):
         s.kci_vec_searcher_set_qg_exact.restype = C.c_int; s.kci_vec_searcher_set_qg_exact.argtypes = [C.c_void_p, C.c_int]
+    if hasattr(s, "kci_vec_searcher_set_qg_stop"):
+        s.kci_vec_searcher_set_qg_stop.restype = C.c_int; s.kci_vec_searcher_set_qg_stop.argtypes = [C.c_void_p, C.c_int]
+    if hasattr(s, "kci_vec_searcher_set_qg_slack"):
+        s.kci_vec_searcher_set_qg_slack.restype = C.c_int; s.kci_vec_searcher_set_qg_slack.argtypes = [C.c_void_p, C.c_float]
+    if hasattr(s, "kci_vec_searcher_set_rerank_band"):
+        s.kci_vec_searcher_set_rerank_band.restype = C.c_int; s.kci_vec_searcher_set_rerank_band.argtypes = [C.c_void_p, C.c_int]
     s.kci_vec_search_r.restype = C.c_int;          s.kci_vec_search_r.argtypes = [C.c_void_p, c_f32p, C.c_int, C.c_int, c_u64p, c_f32p]
     s.kci_vec_search_rerank.restype = C.c_int;     s.kci_vec_search_rerank.argtypes = [C.c_void_p, c_f32p, C.c_int, C.c_int, C.c_int, c_u64p, c_f32p]
     s.kci_vec_search_filtered.restype = C.c_int;   s.kci_vec_search_filtered.argtypes = [C.c_void_p, c_f32p, C.c_int, C.c_int, C.c_int, _FILTER, C.c_void_p, c_u64p, c_f32p]
@@ -159,6 +165,9 @@ def _bind(lib):
         s.kci_vec_is_l2.restype = C.c_int;         s.kci_vec_is_l2.argtypes = [C.c_void_p]
     if hasattr(s, "kci_vec_new_ip"):
         s.kci_vec_new_ip.restype = C.c_void_p;     s.kci_vec_new_ip.argtypes = [C.c_int, C.c_int, C.c_int, C.c_float]
+    if hasattr(s, "kci_vec_bridge"):
+        s.kci_vec_bridge.restype = C.c_int
+        s.kci_vec_bridge.argtypes = [C.c_void_p, C.c_void_p, C.c_uint32, C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_void_p]
     if hasattr(s, "kci_vec_learn"):
         s.kci_vec_learn.restype = C.c_int
         s.kci_vec_learn.argtypes = [C.c_void_p, C.c_void_p, C.c_uint32, C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_int, C.POINTER(C.c_float)]
@@ -321,29 +330,18 @@ def _ids_u64(ids, n, what):
 
 
 def _fs(path, existing=False):
-    """A path as the bytes the C library opens. On Windows the library opens files with the system's code page
-    (fopen), not UTF-8: it is given the path in that code page; a path the code page cannot write goes by its short
-    (8.3) name.
+    """A path as the bytes the C library opens: UTF-8. The library reads a name that is valid UTF-8 as UTF-8 on
+    Windows too, so any name works on any Windows.
     existing=True (load): a file an earlier version wrote under the garbled name is still found."""
     p = os.fspath(path)
     if isinstance(p, bytes): return p
     if sys.platform != "win32": return os.fsencode(p)
     if existing and not os.path.exists(p):
         try:
-            old = p.encode("utf-8")
-            if os.path.exists(old.decode("mbcs")): return old
+            old = p.encode("utf-8").decode("mbcs")                       # the name 0.2.28 and earlier wrote
+            if os.path.exists(old): return old.encode("utf-8")
         except (UnicodeError, ValueError): pass
-    try: return p.encode("mbcs", "strict")
-    except UnicodeEncodeError: pass
-    full = os.path.abspath(p); head, tail = os.path.split(full)
-    buf = C.create_unicode_buffer(32768)
-    for whole, part, rest in ((True, full, ""), (False, head, tail)):  # the file itself (it exists), or its folder + the name
-        n = C.windll.kernel32.GetShortPathNameW(part, buf, len(buf))
-        if 0 < n < len(buf):
-            try: return (buf.value if whole else os.path.join(buf.value, rest)).encode("mbcs", "strict")
-            except UnicodeEncodeError: pass
-    raise ValueError(f"kci_vec: this Windows cannot hand the path {p!r} to the library (characters outside the system's "
-                     "code page, and the drive keeps no short names): use a path in plain letters")
+    return p.encode("utf-8")
 
 
 def _key_bytes(key):
@@ -458,6 +456,9 @@ class KciVec:
         self.probe_gap = (0.0, 8)
         self.eps = 0.0
         self.qg_exact = False
+        self.rerank_band = 0
+        self.qg_slack = 0.0
+        self.qg_stop = 0
         self.qg = False
         self.attached = False
         self.exact_cells = None        # search(): the exact answer at any size; a number: only while count x dim <= it; 0 = never
@@ -801,6 +802,39 @@ class KciVec:
         self.qg_exact = 2 if (on == 2 and on is not True) else (1 if on else 0)
         self._free_searchers()
 
+    def set_qg_stop(self, n=0):
+        """With set_qg_exact(True): end the walk when the next candidate is farther than the n-th best row found (n <
+        ef); the result set still keeps ef rows. 0 = off."""
+        if not hasattr(self.lib, "kci_vec_searcher_set_qg_stop"):
+            raise RuntimeError("this libkci_vec has no kci_vec_searcher_set_qg_stop (rebuild the library)")
+        n = int(n)
+        if n < 0 or n > 4096:
+            raise ValueError("n must be 0..4096")
+        self.qg_stop = n
+        self._free_searchers()
+
+    def set_qg_slack(self, slack=0.005):
+        """With set_qg_exact(True): neighbours whose estimate is up to `slack` beyond the bound are also checked with
+        their int8 rows. 0 = off, at most 0.1."""
+        if not hasattr(self.lib, "kci_vec_searcher_set_qg_slack"):
+            raise RuntimeError("this libkci_vec has no kci_vec_searcher_set_qg_slack (rebuild the library)")
+        slack = float(slack)
+        if not (0.0 <= slack <= 0.1):
+            raise ValueError("slack must be 0..0.1")
+        self.qg_slack = slack
+        self._free_searchers()
+
+    def set_rerank_band(self, band=16):
+        """With set_qg_exact(True): the exact pass reads only the candidates within `band` ranks of the k-th. 0 = off
+        (every candidate gets the exact pass), 1..64; used only when k > band."""
+        if not hasattr(self.lib, "kci_vec_searcher_set_rerank_band"):
+            raise RuntimeError("this libkci_vec has no kci_vec_searcher_set_rerank_band (rebuild the library)")
+        band = int(band)
+        if band < 0 or band > 64:
+            raise ValueError("band must be 0..64")
+        self.rerank_band = band
+        self._free_searchers()
+
     @property
     def unique(self):
         """With dedup=True: True = a search answers with one id per distinct vector (k results are k different
@@ -883,6 +917,12 @@ class KciVec:
                 self.lib.kci_vec_searcher_set_qg(self._s, 1)
             if self.qg_exact:
                 self.lib.kci_vec_searcher_set_qg_exact(self._s, int(self.qg_exact))
+            if self.qg_stop:
+                self.lib.kci_vec_searcher_set_qg_stop(self._s, int(self.qg_stop))
+            if self.qg_slack:
+                self.lib.kci_vec_searcher_set_qg_slack(self._s, float(self.qg_slack))
+            if self.rerank_band:
+                self.lib.kci_vec_searcher_set_rerank_band(self._s, int(self.rerank_band))
         return self._s
 
     def _filter(self, filt):
@@ -1056,6 +1096,29 @@ class KciVec:
         if (own < 0).any() or (nb < -1).any():      # as search_many: an id of 2**63 or more does not fit int64
             raise ValueError("knn_graph: an id of 2**63 or more does not fit the int64 answer")
         return own, nb, sc
+
+    def bridge(self, queries, answers, k=0, ef=0, per_node=0, passes=2, threads=0):
+        """For queries that are unlike the stored vectors (text asking for images...): give a sample of such queries with
+        their true nearest ids, and the graph gets edges to the answers a search missed. queries: float32 [nq, dim];
+        answers: ids [nq, per_query], nearest first. k: how many of each query's answers count (0 = all given); ef:
+        the width searched at (0 = k/2; it may be below k); per_node: most such
+        edges a row takes (0 = M). Cosine indexes, after build(). The quantized graph is dropped: call build_qg()
+        again after. Saved with the index; build() and compact() make a graph without them. Returns the number of
+        edges added."""
+        if not hasattr(self.lib, "kci_vec_bridge"):
+            raise RuntimeError("this libkci_vec has no kci_vec_bridge (from before 2026-12-09)")
+        Qs = np.ascontiguousarray(queries, dtype=np.float32); A = np.ascontiguousarray(answers, dtype=np.uint64)
+        if Qs.ndim != 2 or A.ndim != 2 or len(Qs) != len(A) or Qs.shape[1] != self.dim:
+            raise ValueError("queries must be [nq, dim] and answers [nq, per_query]")
+        k = int(k) or A.shape[1]; ef = int(ef); pn = int(per_node)
+        if ef < 0:
+            raise ValueError("ef must be 0 (= k/2) or more")
+        st = (C.c_uint64 * 6)(); n = 0
+        for _ in range(max(1, int(passes))):
+            if self.lib.kci_vec_bridge(self._v, Qs.ctypes.data, len(Qs), A.ctypes.data, A.shape[1], k, ef, pn, int(threads), st) != 0:
+                raise RuntimeError("kci_vec_bridge failed (index not built? not a cosine index? out of memory?)")
+            n += int(st[2]) + int(st[3])
+        return n
 
     def learn(self, queries, answers, nclusters=0, list_cap=0, threads=0, pack=False):
         """Learn lists from a query sample, for data whose queries come from another distribution than the vectors and
