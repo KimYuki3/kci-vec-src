@@ -92,6 +92,7 @@ struct KciVec {
     int       protect;
     int       vf_mmap;  /* 1 = vf is a read-only mmap of a disk file (RAM stays int8) */
     size_t    vf_maplen;
+    size_t    vq_mml, vf_mml;
     int       vf_fd;
     int       building; /* 1 = accepting adds (reserve allocates training vf); 0 = loaded */
     uint64_t *vid;      /* [cap] caller ids */
@@ -200,13 +201,70 @@ static void *kv_valloc(const KciVec *v, size_t n){
 #endif
     (void)v; return malloc(n ? n : 1);
 }
-/* wipe, unlock and free a vector buffer of n bytes */
-static void kv_vfree(const KciVec *v, void *p, size_t n){
+/* On Linux the large row buffers are anonymous mappings of their own and grow with mremap, so adding rows does not
+ * hold two copies of them at once. Elsewhere, and with kci_vec_protect, they are allocated and copied. */
+#if defined(__linux__) && !defined(KV_NO_MREMAP) && defined(MREMAP_MAYMOVE) && defined(MREMAP_FIXED)
+# define KV_GROW_INPLACE 1
+#else
+# define KV_GROW_INPLACE 0
+#endif
+#ifndef KV_MM_MIN
+# define KV_MM_MIN ((size_t)64 << 20)   /* -DKV_MM_MIN=1 makes every row buffer take this path (the tests) */
+#endif
+/* free p, which is v->vq, v->vf or a buffer from kv_valloc */
+static void kv_rawfree(KciVec *v, void *p){
     if(!p) return;
-    kv_wipe(p, n);
-    if(v->protect) kv_unlock_region(p, n);
+#if KV_GROW_INPLACE
+    if(p == (void *)v->vf && v->vf_mml){ munmap(p, v->vf_mml); v->vf_mml = 0; return; }
+    if(p == (void *)v->vq && v->vq_mml){ munmap(p, v->vq_mml); v->vq_mml = 0; return; }
+#endif
     free(p);
 }
+/* 1 when p is one of our own row mappings (kv_mm_grow) */
+static int kv_is_mm(const KciVec *v, const void *p){
+    return p && ((p == (const void *)v->vf && v->vf_mml) || (p == (const void *)v->vq && v->vq_mml));
+}
+/* wipe, unlock and free a vector buffer of n bytes. Our own row mappings go back to the kernel unwiped: munmap
+ * leaves no copy in the process, and the kernel zeroes a page before anyone gets it again. */
+static void kv_vfree(KciVec *v, void *p, size_t n){
+    if(!p) return;
+    if(!kv_is_mm(v, p)) kv_wipe(p, n);
+    if(v->protect) kv_unlock_region(p, n);
+    kv_rawfree(v, p);
+}
+#if KV_GROW_INPLACE
+/* len bytes of address space on a 2 MB boundary (huge pages), readable and writable when rw */
+static void *kv_mm_aligned(size_t len, int rw){
+    const size_t al = (size_t)2 << 20;
+    char *r = mmap(NULL, len + al, rw ? PROT_READ|PROT_WRITE : PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|(rw ? 0 : MAP_NORESERVE), -1, 0);
+    if(r == MAP_FAILED) return NULL;
+    char *a = (char *)(((uintptr_t)r + al - 1) & ~(uintptr_t)(al - 1));
+    if(a > r) munmap(r, (size_t)(a - r));
+    if(r + len + al > a + len) munmap(a + len, (size_t)(r + len + al - (a + len)));
+    return a;
+}
+/* *pp (old_n bytes, *mml bytes mapped by us or 0) becomes n bytes with its first `used` bytes kept. Ours already:
+ * mremap to a new 2 MB-aligned place (the pages move, nothing is copied). Else: a new mapping, the used bytes copied
+ * once and the old buffer wiped and freed. -1 and nothing changed when memory runs out. */
+static int kv_mm_grow(KciVec *v, void **pp, size_t *mml, size_t old_n, size_t used, size_t n){
+    const size_t al = (size_t)2 << 20, len = (n + al - 1) / al * al;
+    void *p;
+    if(*mml){
+        if(len <= *mml) return 0;
+        void *dst = kv_mm_aligned(len, 0); if(!dst) return -1;
+        p = mremap(*pp, *mml, len, MREMAP_MAYMOVE|MREMAP_FIXED, dst);
+        if(p == MAP_FAILED){ munmap(dst, len); return -1; }
+    } else {
+        p = kv_mm_aligned(len, 1); if(!p) return -1;
+        if(*pp){ memcpy(p, *pp, used); kv_vfree(v, *pp, old_n); }
+    }
+# ifdef MADV_HUGEPAGE
+    madvise(p, len, MADV_HUGEPAGE);
+# endif
+    *pp = p; *mml = len;
+    return 0;
+}
+#endif
 static void kv_zero_lazy(void *p, size_t n){
 #if defined(__linux__) && defined(MADV_DONTNEED)
     size_t ps = kv_pagesz(); uintptr_t a = (uintptr_t)p, e = a + n, pa = (a + ps - 1) / ps * ps, pe = e / ps * ps;
@@ -970,7 +1028,7 @@ static void vf_free(KciVec *v){
 #endif
         v->vf_mmap=0; v->vf_maplen=0; v->vf_fd=-1;
     } else {
-        free(v->vf);
+        kv_rawfree(v, v->vf);
     }
     v->vf=NULL;
 }
@@ -989,7 +1047,7 @@ void kci_vec_free(KciVec *v){
     graph_free(v);
     kv_ivf_free(v->ivf);
     kv_vfree(v, v->vq, (size_t)v->cap * v->dim); v->vq = NULL;
-    if(v->vf && !v->vf_mmap){ kv_wipe(v->vf, (size_t)v->cap * v->dim * sizeof(float)); if(v->protect) kv_unlock_region(v->vf, (size_t)v->cap * v->dim * sizeof(float)); }
+    if(v->vf && !v->vf_mmap && !kv_is_mm(v, v->vf)){ kv_wipe(v->vf, (size_t)v->cap * v->dim * sizeof(float)); if(v->protect) kv_unlock_region(v->vf, (size_t)v->cap * v->dim * sizeof(float)); }
     vf_free(v); free(v->vid);
     if(v->ipm){ kv_wipe(v->ipm, (size_t)v->udim*sizeof(float)); free(v->ipm); }
     if(v->ffree) v->ffree(v->fctx);
@@ -1010,7 +1068,7 @@ int kci_vec_float_mmap(KciVec *v, const char *path){
     int fd=open(path, O_RDONLY); if(fd<0) return -1;
     void *m=mmap(NULL, n, PROT_READ, MAP_SHARED, fd, 0);
     if(!m || m==(void*)-1){ close(fd); return -1; }
-    free(v->vf);
+    kv_rawfree(v, v->vf);
     v->vf=(float*)m; v->vf_mmap=1; v->vf_maplen=n; v->vf_fd=fd;
     return 0;
 }
@@ -1031,20 +1089,29 @@ int kci_vec_reserve(KciVec *v, uint32_t need){
     while(nc < need) nc *= 2;
     int wantf = (v->building || v->keepf) && !v->vf_mmap && !v->ffn;
     size_t nq_b = (size_t)nc * v->dim, nf_b = nq_b * sizeof(float);
-    int8_t   *nq = kv_valloc(v, nq_b);
+    /* the large buffers grow in place (kv_mm_grow), the others as before */
+    const int mmq = KV_GROW_INPLACE && !v->protect && (v->vq_mml || nq_b >= KV_MM_MIN);
+    const int mmf = KV_GROW_INPLACE && wantf && !v->protect && (v->vf_mml || nf_b >= KV_MM_MIN);
+    int8_t   *nq = mmq ? NULL : kv_valloc(v, nq_b);
     uint64_t *ni = malloc((size_t)nc * sizeof(uint64_t));
-    float    *nf = wantf ? kv_valloc(v, nf_b) : NULL;
-    if(!nq || !ni || (wantf && !nf)){ free(nq); free(ni); free(nf); return -1; }   /* old buffers untouched */
+    float    *nf = wantf && !mmf ? kv_valloc(v, nf_b) : NULL;
+    if((!mmq && !nq) || !ni || (wantf && !mmf && !nf)){ free(nq); free(ni); free(nf); return -1; }   /* old buffers untouched */
     size_t oq_b = (size_t)v->cap * v->dim;
-    if(v->vq){ memcpy(nq, v->vq, (size_t)v->count * v->dim); kv_vfree(v, v->vq, oq_b); }
+#if KV_GROW_INPLACE
+    /* the codes hold nothing until the index is built */
+    if((mmf && kv_mm_grow(v, (void **)&v->vf, &v->vf_mml, oq_b * sizeof(float), (size_t)v->count * v->dim * sizeof(float), nf_b) != 0)
+     || (mmq && kv_mm_grow(v, (void **)&v->vq, &v->vq_mml, oq_b, v->built ? (size_t)v->count * v->dim : 0, nq_b) != 0)){
+        free(nq); free(ni); free(nf); return -1; }   /* a buffer that already grew stays larger; cap and the rest as they were */
+#endif
+    if(!mmq){ if(v->vq){ memcpy(nq, v->vq, (size_t)v->count * v->dim); kv_vfree(v, v->vq, oq_b); } v->vq = nq; }
     if(v->vid){ memcpy(ni, v->vid, (size_t)v->count * sizeof(uint64_t)); free(v->vid); }
-    if(wantf){
+    if(wantf && !mmf){
         if(v->vf){ memcpy(nf, v->vf, (size_t)v->count * v->dim * sizeof(float)); kv_vfree(v, v->vf, oq_b * sizeof(float)); }
         v->vf = nf;
         if(v->protect) kv_protect_region(nf, nf_b);
     }
-    v->vq = nq; v->vid = ni;
-    if(v->protect) kv_protect_region(nq, nq_b);
+    v->vid = ni;
+    if(v->protect) kv_protect_region(v->vq, nq_b);
     v->cap = nc;
     return 0;
 }
@@ -3622,7 +3689,7 @@ int kci_vec_set_float_source(KciVec *v, KciVecFloatFn fn, void *ctx, void (*ctx_
     if(!v || !fn || !v->ivf || v->built || v->vf_mmap || v->l2 || KV_RO(v)) return -1;
     if(v->ffree) v->ffree(v->fctx);
     v->ffn=fn; v->fctx=ctx; v->ffree=ctx_free;
-    if(v->vf){ kv_wipe(v->vf, (size_t)v->cap*v->dim*sizeof(float));
+    if(v->vf){ if(!kv_is_mm(v, v->vf)) kv_wipe(v->vf, (size_t)v->cap*v->dim*sizeof(float));
         if(v->protect) kv_unlock_region(v->vf, (size_t)v->cap*v->dim*sizeof(float));
         vf_free(v); v->vf=NULL; }
     v->keepf=0; v->building=0;
@@ -4212,12 +4279,32 @@ static int enc_fread(FILE *f, void *dst, size_t n, KvIO *io){
 #define kv_fseek fseeko
 #define kv_ftell ftello
 #endif
+/* the file's contents on the disk before it replaces the old one (F_FULLFSYNC on macOS, where fsync only reaches
+ * the drive's cache); on POSIX the folder is synced after the rename. A failed sync fails the save. */
+static int kv_sync_file(FILE *f){
+    if(fflush(f)!=0) return -1;
+    int fd=fileno(f); if(fd<0) return -1;
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if(fcntl(fd, F_FULLFSYNC)==0) return 0;   /* some file systems refuse it: fall back to fsync */
+#endif
+    return fsync(fd)==0 ? 0 : -1;
+}
 #ifdef _WIN32
 static int kv_replace_file(const char *from, const char *to){
     return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
 }
 #else
-static int kv_replace_file(const char *from, const char *to){ return rename(from, to); }
+static int kv_replace_file(const char *from, const char *to){
+    if(rename(from, to)!=0) return -1;
+    const char *sl=strrchr(to, '/');
+    char dir[4096];
+    if(!sl){ dir[0]='.'; dir[1]=0; }
+    else if(sl==to){ dir[0]='/'; dir[1]=0; }
+    else { size_t n=(size_t)(sl-to); if(n>=sizeof dir) return 0; memcpy(dir, to, n); dir[n]=0; }
+    int fd=open(dir, O_RDONLY);
+    if(fd>=0){ (void)fsync(fd); close(fd); }   /* the rename is done; a folder that cannot be synced does not undo it */
+    return 0;
+}
 #endif
 static int kv_verify_file(FILE *f, KvCmac *m){
     int64_t here=(int64_t)kv_ftell(f);
@@ -4371,7 +4458,7 @@ int kci_vec_save_ex(KciVec *v, const char *path, const uint8_t *key, int keylen,
     }
     if(io.kind){ uint8_t tag[16]; kv_cmac_final(&io.mac,tag); ok &= fwrite(tag,16,1,f)==1; }
     memset(&io,0,sizeof io);
-    if(fflush(f)!=0) ok=0;
+    if(kv_sync_file(f)!=0) ok=0;
     fclose(f);
     if(ok && kv_replace_file(tmp, path)==0) return 0;   /* atomic publish */
     remove(tmp);                               /* failed: leave existing snapshot intact */
@@ -4708,7 +4795,7 @@ int kci_vec_image_save(const KciVec *v, const char *path){
     }
 #undef KVI_PUT
 #undef KVI_PAD
-    if(fflush(fp)!=0) ok=0;
+    if(kv_sync_file(fp)!=0) ok=0;
     fclose(fp);
     if(ok && pos==(wg ? x.total : tail0) && kv_replace_file(tmp, path)==0) return 0;
     remove(tmp); return -1;
@@ -4997,9 +5084,9 @@ int kci_vec_protect(KciVec *v){
 #ifndef _WIN32
     /* move vector buffers that are not page-aligned (malloc'd by a build, a reorder or a load) to aligned memory */
     if(v->vq && ((uintptr_t)v->vq % ps)){ int8_t *n = kv_valloc(v, q_b); if(!n) return -1;
-        memcpy(n, v->vq, q_b); kv_wipe(v->vq, q_b); free(v->vq); v->vq = n; }
+        memcpy(n, v->vq, q_b); kv_wipe(v->vq, q_b); kv_rawfree(v, v->vq); v->vq = n; }
     if(v->vf && !v->vf_mmap && ((uintptr_t)v->vf % ps)){ float *n = kv_valloc(v, q_b * sizeof(float)); if(!n) return -1;
-        memcpy(n, v->vf, q_b * sizeof(float)); kv_wipe(v->vf, q_b * sizeof(float)); free(v->vf); v->vf = n; }
+        memcpy(n, v->vf, q_b * sizeof(float)); kv_wipe(v->vf, q_b * sizeof(float)); kv_rawfree(v, v->vf); v->vf = n; }
 #else
     (void)ps;
 #endif
