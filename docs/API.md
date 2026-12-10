@@ -332,7 +332,7 @@ w = KciVec.load("index.kv", key=b"a long secret", rerank=200)
 ```
 
 - A wrong key, a damaged file or an altered file makes `load` raise `RuntimeError`. The tamper check runs before anything is read.
-- `save` raises `RuntimeError` when it cannot write the file (up to 0.2.26 it returned `False`). With a key, `load` refuses a file that is not encrypted (it may have been replaced).
+- `save` raises `RuntimeError` when it cannot write the file (up to 0.2.26 it returned `False`). It returns once the file is on the disk, so a power cut right after it does not lose the file (since 0.2.35). On Windows the folder may have any name, Japanese and other scripts included (since 0.2.36). With a key, `load` refuses a file that is not encrypted (it may have been replaced).
 - `load` does not know the `rerank` the index was made with: pass it again.
 - The lists and the quantized graph are in the file. A loaded index uses them without building again.
 
