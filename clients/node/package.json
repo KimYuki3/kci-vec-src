@@ -1,6 +1,6 @@
 {
   "name": "kci-vec",
-  "version": "0.2.32",
+  "version": "0.2.36",
   "description": "Embedded vector search for Node.js: exact answers by default, encrypted files",
   "main": "index.js",
   "types": "index.d.ts",

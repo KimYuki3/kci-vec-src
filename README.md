@@ -49,12 +49,14 @@ Bringing your own vectors: see "Usage" below.
 | Nearest vectors | Cosine, Euclidean (L2), inner product. Two structures: a graph that is walked, and partitions that are scanned | stable |
 | Insert, delete, compact after the build | Both structures | stable |
 | Filtered search | By attribute or permission, applied during the search (not cut afterwards) | stable |
-| Encrypted saves | AES-256-CTR; tampering detected with CMAC; a wrong key or a damaged file is refused | stable |
+| Encrypted saves | AES-256-CTR; tampering detected with CMAC; a wrong key or a damaged file is refused. A save returns once it is on the disk (since 0.2.35). On Windows too, a folder of any name, Japanese and others, can be saved into (since 0.2.36) | stable |
 | Search by handing over texts | `kci_vec.text`. Long texts are split automatically. Built-in default models for Japanese and English | experimental |
 | Together with word matching | Meaning plus words (BM25 or a sparse model), so part numbers, names and abbreviations are not lost | experimental |
 | A hook for your re-ranker | Take the candidates out and hand them to a re-ranking model of your own | experimental |
 | Identical vectors kept once | For data where the same text is stored many times (`kci_vec_set_dedup`) | stable |
 | The nearest neighbours of every vector | For clustering, UMAP, near-duplicates (`kci_vec.neighbors`, since 0.2.26); also as a scikit-learn step | experimental |
+| Code written for Chroma or faiss, as it is | Change the import to `from kci_vec import chroma as chromadb` / `from kci_vec import faiss`; the answers miss nothing (since 0.2.34) | experimental |
+| Approximate search when the queries are of another kind than the stored items | Text asking for images, for example: hand a sample of queries and their answers to `bridge()`, and the approximate search misses less (since 0.2.36) | experimental |
 | From PostgreSQL | The extension in `pg/`, called through SQL functions | prototype |
 | One index shared by several processes | A read-only image opened with mmap | stable |
 
