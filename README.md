@@ -99,9 +99,23 @@ The VIBE flow (a benchmark on data from current embedding models), k = 100, one 
 | KCI-Vec graph | 21,294 / 18,197 / 12,139 | 13,619 / 9,649 / 5,982 |
 | glass | 14,860 / 11,892 / 8,874 | 9,877 / 7,378 / 4,961 |
 
+The VIBE flow on the image data imagenet-align-640 (1.28 M items, 640 dims, cosine; the queries are of another kind than the stored items), against RAVEN on the same machine, best QPS per recall@100
+(k = 100, one core, 9950X; KCI-Vec 0.2.36 on 2026-12-10, RAVEN with its official VIBE configuration on 2026-12-09):
+
+| recall@100 | KCI-Vec | RAVEN |
+|---|---|---|
+| ≥ 0.90 | 18,033 | 11,240 |
+| ≥ 0.95 | 15,796 | 10,822 |
+| ≥ 0.99 | 9,533 | 8,085 |
+| ≥ 0.998 | 4,917 | 2,530 |
+| ≥ 0.999 | 3,443 | 2,120 |
+
+- Building the index took 579 s for KCI-Vec and 869 s for RAVEN. The KCI-Vec index is 9.3 GB.
+- The sample queries that VIBE distributes with this dataset (316 k) are used when the index is built.
+
 - On the Xeon with glove-100 it is level with or slightly below qsgngt at 0.90 and 0.95, and above at 0.99.
 - The agnews figures are from 0.2.3 on. Up to 0.2.2 it was behind glass from 0.95 up.
-- The KCI-Vec index is larger than glass on these two datasets (at the points above, yahoo: 4.9–5.0 GB against 0.7–0.8 GB; agnews: 5.0–7.4 GB against 2.5–3.6 GB).
+- The KCI-Vec index is larger than glass on yahoo and agnews (at the points above, yahoo: 4.9–5.0 GB against 0.7–0.8 GB; agnews: 5.0–7.4 GB against 2.5–3.6 GB).
   A memory-first form was added in 0.2.8 (not yet measured in the VIBE flow).
 - There are places it does not reach: on glove-200, for example, neither method reached recall 0.99.
 - The comparison with pgvector inside PostgreSQL is under "From PostgreSQL" below.
