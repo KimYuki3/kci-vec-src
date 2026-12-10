@@ -4,16 +4,17 @@
 ベクトルやモデルのことを知らなくても、下の順に打てば動きます。文章は自分の機械の外に出ません。
 
 この手順は、まっさらな環境で上から順に打って確かめました (2026-11-22、kci-vec 0.2.12、Ubuntu 24.04 の WSL2、Python 3.12)。
+2026-12-11 に kci-vec 0.2.36 で、Windows 11 (Python 3.12) と macOS 15 の Apple M2 (Python 3.13) でも全部打ち直し、同じ答えが出ることを確かめました。
 `kci_vec.text` は「実験的」な部品です。名前や引数は、今後の版で変わることがあります。
 
 ## 用意するもの
 
 | | |
 |---|---|
-| 機械 | Linux (x86-64、Ubuntu 22.04 以降)。この手順を確かめたのはここです。0.2.16 から Windows 用と macOS 用の部品もありますが、この手順 (言語モデルを使います) はそこでは確かめていません。Windows は WSL2 の中が、確かめてある道です |
-| Python | 3.10 以降 (確かめたのは 3.12) |
+| 機械 | Linux (Ubuntu 22.04 以降)、Windows (x86-64)、macOS。確かめたのは Ubuntu 24.04 (WSL2)、Windows 11、macOS 15 (Apple M2) |
+| Python | 3.10 以降 (確かめたのは 3.12 と 3.13)。`python3 --version` (Windows は `py --version`) で確かめます。Mac に最初から入っている `python3` は 3.9 のことがあります。そのときは新しいもの (python.org か Homebrew) を入れてください |
 | ディスク | 2 GB ほど (道具 1.5 GB、言語モデル 0.15〜0.7 GB) |
-| ネット | 最初の 1 回だけ (道具と言語モデルを取ってくる)。そのあとは切っていても動きます (確かめるなら `export HF_HUB_OFFLINE=1` を付けて流す。ネットを見に行かなくなります) |
+| ネット | 最初の 1 回だけ (道具と言語モデルを取ってくる)。そのあとは切っていても動きます (確かめるなら `export HF_HUB_OFFLINE=1`、Windows では `set HF_HUB_OFFLINE=1` を付けて流す。ネットを見に行かなくなります) |
 
 ## 1. 入れる (1〜数分)
 
@@ -25,7 +26,14 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install transformers
 ```
 
-- 2 行めの `source venv/bin/activate` は、端末を開き直すたびに打ちます。
+Windows (コマンド プロンプト) では、最初の 2 行がこうなります。
+
+```bat
+py -m venv venv
+venv\Scripts\activate
+```
+
+- 2 行めの `source venv/bin/activate` (Windows は `venv\Scripts\activate`) は、端末を開き直すたびに打ちます。
 - `pip install kci-vec` は [PyPI](https://pypi.org/project/kci-vec/) から最新の版を入れます (Linux x86-64 は 0.2.15 から、Windows と macOS は 0.2.16 から)。
 - `torch` は大きいです (CPU 用で 200 MB ほど)。上の書き方だと GPU 用の部品を取ってこないので、小さく済みます。
 
@@ -127,7 +135,10 @@ ix.texts[hit.id]                                 # 元の文章の全文
 
 | 起きること | わけと、すること |
 |---|---|
-| `pip install` が「合う配布物が無い」と言う | 部品があるのは Linux x86-64、Windows x86-64、macOS です (0.2.16 以降)。pip を新しくするか、機械がこのどれかかを確かめてください |
+| `pip install` が「合う配布物が無い」と言う | 部品があるのは Linux (x86-64 と arm64)、Windows x86-64、macOS です。pip を新しくするか、機械がこのどれかかを確かめてください |
+| Mac で `pip install kci-vec` が古い版を入れる | `venv` を作った `python3` が 3.10 より古いです (最初から入っているものは 3.9)。新しい Python で `venv` を作り直してください |
+| Windows の PowerShell で `activate` が動かない | コマンド プロンプトを使うか、`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` で一度だけ許してください |
+| Windows で、最初の 1 回にシンボリックリンクの警告が出る | 故障ではありません。モデルはリンクなしで保存され、同じに動きます |
 | 最初の 1 回がとても遅い | 言語モデルを取ってきています。2 回めからは速くなります |
 | 文章を入れるのが遅い | 文章をモデルに読ませるのに時間がかかります。この機械では 1 秒に 6 件ほどでした (CPU)。1 万件で 30 分ほど。入れるのは最初の 1 回だけで、保存すれば次は開くだけです |
 | 入れた件数が多くて重い | 数万〜10 万件くらいまでを想定しています。本文は全部メモリに持ちます |
