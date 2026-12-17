@@ -10,7 +10,7 @@ or images. There is no search server to run, the data does not leave your machin
 | Form | One C file (`kci_vec.c` + `kci_vec.h`), no dependencies. Callable from Python |
 | Where it fits | In-house systems, on-device software, search shipped inside a product: places where the data cannot go to an outside service |
 | Size it is meant for | Tens of thousands to a few million items. The search runs on one byte per dimension. By default the float vectors are kept beside them, to score the best candidates exactly; with `rerank=0` only the bytes are kept, about a quarter of the memory of float, at a lower recall |
-| Current version | 0.2.36 (2026-12-10). Changes per version: the [releases page](https://github.com/KimYuki3/kci-vec-dist/releases). The evaluation package (wheel) is in [kci-vec-dist](https://github.com/KimYuki3/kci-vec-dist) |
+| Current version | 0.2.37 (2026-12-17). Changes per version: the [releases page](https://github.com/KimYuki3/kci-vec-dist/releases). The evaluation package (wheel) is in [kci-vec-dist](https://github.com/KimYuki3/kci-vec-dist) |
 | Stage | Research stage. Every figure was measured by the developer; none has been confirmed by a third party yet |
 
 ## The first ten minutes: put texts in, ask a question
@@ -57,6 +57,8 @@ Bringing your own vectors: see "Usage" below.
 | The nearest neighbours of every vector | For clustering, UMAP, near-duplicates (`kci_vec.neighbors`, since 0.2.26); also as a scikit-learn step | experimental |
 | Code written for Chroma or faiss, as it is | Change the import to `from kci_vec import chroma as chromadb` / `from kci_vec import faiss`; the answers miss nothing (since 0.2.34) | experimental |
 | Approximate search when the queries are of another kind than the stored items | Text asking for images, for example: hand a sample of queries and their answers to `bridge()`, and the approximate search misses less (since 0.2.36) | experimental |
+| A smaller index, for searching only | `shrink()` after the build. Saved and loaded small; nothing can be added afterwards (since 0.2.37) | experimental |
+| Every item above a line, instead of the best k | `search_within()`: how many past cases were like this one. You choose the line, or find it from your own examples (since 0.2.37) | experimental |
 | From PostgreSQL | The extension in `pg/`, called through SQL functions | prototype |
 | One index shared by several processes | A read-only image opened with mmap | stable |
 
@@ -74,7 +76,8 @@ Stated first. If one of these is you, another tool will suit better.
 - L2 and inner-product indexes get coarse when a few vectors are far longer than the rest. They suit data of even lengths.
 - Data with many identical vectors lowers the graph's recall as it is. Use `kci_vec_set_dedup` (since 0.2.8).
 - Files saved from an index with `kci_vec_set_dedup`, or with the memory-first quantized graph (`kci_vec_build_qg_res`), cannot be read by versions up to 0.2.7 (they refuse them).
-- ARM runs mostly the portable C path and is slower than x86.
+- Files saved after `shrink()` or `search_only()`, and files of the memory-first quantized graph or of a text index with `sparse="bm25"` saved by 0.2.37, cannot be read by versions up to 0.2.36 (they refuse them).
+- On 64-bit ARM the partitions run the portable C path and are slower than on x86. The graph searches have code of their own for ARM (since 0.2.37).
 - The distributed Python packages (wheels, from 0.2.16): Linux x86-64 (AVX2, AVX-512 where present), Linux arm64 (from 0.2.33), Windows x86-64 (AVX2) and macOS (Apple silicon; Intel Macs with AVX2, 2013 and later). The Windows and Intel-Mac packages carry the AVX2 build only. An Intel Mac without AVX2 is not checked for and will crash. The macOS packages were built and tested on hosted build machines, not on a Mac of the author's.
 
 ## Measured results

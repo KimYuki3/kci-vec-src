@@ -174,17 +174,18 @@ int main(void){
         kci_vec_free(v);
         remove(path);
     }
-    for(int hv = 0; hv < 2; hv++){                 /* 0: floats, 1: halves */
+    for(int hv = 0; hv < 3; hv++){
         KciVec *v = kci_vec_new(D, 16, 100); kci_vec_keep_float(v, 1);
         for(int i = 0; i < N; i++) kci_vec_add(v, 1000 + (uint64_t)i, X + (size_t)i * D);
         kci_vec_build(v, 0, NULL);
         for(int i = 0; i < 30; i++) CHECK(kci_vec_delete(v, 1000 + 11 * i) == 0, "delete before the graph image");
         CHECK(kci_vec_build_qg_ex(v, 2, 16, 0) == 0, "build_qg_ex");
-        if(hv) CHECK(kci_vec_half_floats(v) == 0, "half_floats");
+        if(hv) CHECK((hv == 2 ? kci_vec_byte_floats(v) : kci_vec_half_floats(v)) == 0, "half_floats / byte_floats");
         const char *path = "test_image_g.kvimg";
         CHECK(kci_vec_image_save(v, path) == 0, "image_save with a graph");
         KciVec *a = kci_vec_attach(path);
         CHECK(a != NULL, "attach with a graph");
+        CHECK(kci_vec_has_halves(a) == hv, "rows of the exact pass in the image: %d, not %d", kci_vec_has_halves(a), hv);
         if(a){
             KciVecSearcher *sv = kci_vec_searcher_new(v), *sa = kci_vec_searcher_new(a);
             uint64_t iv[64], ia[64]; float fv[64], fa[64], q[64]; int bad = 0;

@@ -21,6 +21,7 @@ item (the exact answer, nothing is missed); a search by words answers the items 
 | vectors already made, with ids, texts, fields | Python | `TextIndex(mode="dense", dense="vectors")` | D |
 | vectors already made, with ids, texts, fields | Node.js | `Store` | F |
 | vectors only, whole-number ids, fine control | Python / Node.js | `KciVec` | E / H |
+| items, and wants every one alike to a question (how many are alike), none missed | Python / Node.js | `search_within` / `searchWithin` | I |
 | code already written for Chroma (`chromadb`) or faiss | Python | `from kci_vec import chroma as chromadb` / `from kci_vec import faiss`: change the import only, the rest stays | - |
 
 Install: `pip install kci-vec` (Windows x64, Linux x64 and arm64, macOS: no compiler needed) or `npm install kci-vec`
@@ -219,6 +220,78 @@ v.save('my.kvec', 'a passphrase');
 const w = KciVec.load('my.kvec', 'a passphrase');
 console.assert(w.search([1, 0, 0], 1)[0].id === 1);
 ```
+
+### I. Every item alike to a question, none missed (how many are alike)
+
+`search(k=...)` returns k items whatever they are. When the user asks "how many past cases were like this one" or
+"all the questions asked before that mean the same", use `search_within`: it returns as many as are at least as near
+as a line (0, 3 or 2,000). It counts items alike in meaning. It does not tell the passages that hold the answer to a
+question from passages on the same topic that do not: for "every passage that answers this", take the top hits of
+`search` (20 - 100) and let a language model read them (or show them to the user).
+
+A line must always be given: which score means "alike" depends on the model and the data, and no fixed line fits
+all. Without labelled examples, use `score="auto"` and show the hits with their scores:
+
+    hits = ix.search_within("question", score="auto")   # where the scores drop the most below the nearest
+    for h in hits: print(round(h.score, 3), h.text)
+
+"auto" always returns something (it cannot say "none"), and the count is a first guess: on Quora's duplicate
+questions about 0.94 of what it returned was right and 0.76 of the alike ones were found. Say so to the user, and
+offer to mark a few of the hits right or wrong. With those marks, let `choose_line` pick the line for their data and
+pass it as `min_score` (then "none alike" gives `[]`). `hit.score` here is the meaning side's score (the cosine); in a
+hybrid index `search` scores the same pair otherwise (meaning and words merged): do not compare the two.
+
+```python
+import numpy as np
+from kci_vec.text import TextIndex
+
+rng = np.random.default_rng(0)
+topic = rng.standard_normal(64).astype(np.float32)
+emb = np.vstack([topic + 0.1 * rng.standard_normal((30, 64)), rng.standard_normal((5000, 64))]).astype(np.float32)
+ix = TextIndex(mode="dense", dense="vectors", verbose=False)    # verbose=False: no progress lines
+ix.add([f"ticket {i}" for i in range(len(emb))], ids=[f"t{i}" for i in range(len(emb))], vectors=emb)
+
+# labelled examples: pairs (question, id). A question is a text, or (index of your own vectors) its vector.
+# One question may be in several pairs. Give ordinary examples as they come, not only the hardest. Among the
+# unlike pairs, include the top answer of a question that has nothing alike: that sets how high "nothing" reaches.
+q1 = topic + 0.1 * rng.standard_normal(64).astype(np.float32)
+q2 = rng.standard_normal(64).astype(np.float32)                  # a question with nothing alike
+alike = [(q1, "t0"), (q1, "t5"), (q1, "t17")]
+unlike = [(q1, "t100"), (q1, "t2000"), (q2, ix.search(vector=q2, k=1)[0].id)]
+line, right, total = ix.choose_line(alike=alike, unlike=unlike)   # right: examples on the correct side, of total
+
+new = topic + 0.1 * rng.standard_normal(64).astype(np.float32)
+hits = ix.search_within(vector=new, score="auto", min_score=line)   # hits as search() gives; each id once
+assert len(hits) == 30
+lone = rng.standard_normal(64).astype(np.float32)                   # a question nothing is alike to
+assert ix.search_within(vector=lone, score="auto", min_score=line) == []
+```
+
+- `score="auto"`: the line goes where the scores drop the most, below the nearest item. `min_score` then drops every
+  hit below it, so the answer is `[]` when even the nearest is below it. Without `min_score` "auto" always returns
+  something. A fixed line instead: `ix.search_within(vector=new, score=0.85)` (every item with score >= 0.85).
+- Questions in words: `ix.search_within("question", score="auto", min_score=line)` and
+  `choose_line(alike=[("question", id), ...], ...)` with question texts. A long text is answered once, at its best
+  part. `TextIndex("ja", verbose=False)` hides the progress lines of adding (not those of loading the model).
+- Vectors only (`KciVec`, whole-number ids): `v.search_within(vec, score=0.9)` or `v.search_within(vec, score="auto",
+  min_score=0.9)`, returns `[(id, score), ...]`. It has no `choose_line`: use `TextIndex(mode="dense", dense="vectors")`
+  as above when the user has labelled examples.
+- Check the labelled pairs: the top answer used as "unlike" must really be unlike (if it is in fact alike, label it
+  alike). `right < total` means no line parts the examples: look at their scores with `search`; more examples help,
+  and an embedding that gives unrelated texts high scores cannot be fixed by the line.
+- Node.js (`TextIndex` searches by meaning only, `score` is the cosine; hits are `{ id, score, text, span, fields }`
+  as from `search`; `KciVec` has `searchWithin(vec, 0.9)` / `searchWithin(vec, 'auto', { minScore })` too):
+
+```js
+const nothing = (await ix.search('a question with nothing alike', 1))[0].id;     // check it is really unlike
+const { line, right, total } = await ix.chooseLine(
+  [['how do I reset my password', 'pw-1'], ['how do I reset my password', 'pw-4']],   // [question, id] alike
+  [['how do I reset my password', 'faq-17'], ['a question with nothing alike', nothing]]);   // unlike
+const hits = await ix.searchWithin('I forgot my password', 'auto', { minScore: line, where: { lang: 'en' } });
+// hits.length: how many entries match (all of them); [] when nothing does
+```
+- `metric="l2"`: `score` is the largest squared distance kept ("auto" is for cosine). A and B / A or B / A but not B:
+  take the sets of ids of two answers.
 
 ## 3. Conditions on fields (`where`)
 

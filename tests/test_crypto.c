@@ -218,12 +218,12 @@ static void test_qg_snapshot(void) {
     for (int i = 0; i < N * D; i++) { s = s * 1664525u + 1013904223u; X[i] = (float)((s >> 8) & 0xFFFF) / 65536.0f - 0.5f; }
     for (int i = 0; i < NQ * D; i++) { s = s * 1664525u + 1013904223u; Q[i] = (float)((s >> 8) & 0xFFFF) / 65536.0f - 0.5f; }
     static uint64_t i0[NQ * 10], i1[NQ * 10]; static float s0[NQ * 10], s1[NQ * 10];
-    for (int hv = 0; hv < 2; hv++) {           /* 0: floats, 1: halves */
+    for (int hv = 0; hv < 3; hv++) {
         KciVec *v = kci_vec_new(D, 16, 100); kci_vec_keep_float(v, 1);
         for (int i = 0; i < N; i++) kci_vec_add(v, (uint64_t)i + 1, X + (size_t)i * D);
         kci_vec_build(v, 1, NULL);
         CHECK(kci_vec_build_qg_ex(v, 2, 16, 1) == 0, "build_qg_ex");
-        if (hv) CHECK(kci_vec_half_floats(v) == 0, "half_floats");
+        if (hv) CHECK((hv == 2 ? kci_vec_byte_floats(v) : kci_vec_half_floats(v)) == 0, "half_floats / byte_floats");
         CHECK(qg_answers(v, Q, NQ, D, i0, s0) == 0, "answers of the built index");
         for (int enc = 0; enc < 2; enc++) {
             const uint8_t *key = enc ? (const uint8_t *)"qg key" : NULL; int kl = enc ? 6 : 0;
@@ -232,7 +232,7 @@ static void test_qg_snapshot(void) {
             CHECK(w != NULL && kci_vec_qg_bytes(w) == kci_vec_qg_bytes(v) && kci_vec_qg_bytes(w) > 0, "load keeps the quantized graph (halves %d, enc %d)", hv, enc);
             if (w) { CHECK(qg_answers(w, Q, NQ, D, i1, s1) == 0, "answers of the loaded index");
                 CHECK(memcmp(i0, i1, sizeof i0) == 0 && memcmp(s0, s1, sizeof s0) == 0, "loaded index answers differently (halves %d, enc %d)", hv, enc);
-                CHECK((w->vh != NULL) == (hv != 0), "halves in the loaded index: %d", w->vh != NULL);
+                CHECK(kci_vec_has_halves(w) == hv, "rows of the exact pass in the loaded index: %d", kci_vec_has_halves(w));
                 kci_vec_free(w); }
             FILE *f = fopen("_q5.kv", "rb"); fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
             uint8_t *buf = malloc(len), *alt = malloc(len); CHECK(fread(buf, 1, len, f) == (size_t)len, "read back"); fclose(f);
@@ -252,6 +252,12 @@ static void test_qg_snapshot(void) {
                 if (sec > 0) {
                     TRYQ("section magic damaged", alt[sec] ^= 0xFF, len, 1);
                     TRYQ("section M damaged", { uint32_t m; memcpy(&m, alt + sec + 8, 4); m += 2; memcpy(alt + sec + 8, &m, 4); }, len, 1);
+                    if (hv == 2) {                /* a width of 0 or not a number, both kinds of rows at once */
+                        long c = len - (long)N * (D + 4) - D * 4;
+                        TRYQ("byte rows: width 0", memset(alt + c, 0, 4), len, 1);
+                        TRYQ("byte rows: centre not a number", memset(alt + c - 8, 0xFF, 4), len, 1);
+                        TRYQ("byte rows and halves", alt[sec + 4] |= 8, len, 1);
+                    }
                     TRYQ("unknown part bit", alt[sec + 4] |= 0x40, len, 1);
                 }
                 TRYQ("cut short", (void)0, len - 64, 1);

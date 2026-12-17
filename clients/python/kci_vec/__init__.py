@@ -90,6 +90,12 @@ def _bind(lib):
     s.kci_vec_new.restype = C.c_void_p;            s.kci_vec_new.argtypes = [C.c_int, C.c_int, C.c_int]
     s.kci_vec_free.argtypes = [C.c_void_p]
     s.kci_vec_keep_float.argtypes = [C.c_void_p, C.c_int]
+    if hasattr(s, "kci_vec_shrink"):
+        s.kci_vec_shrink.restype = C.c_int; s.kci_vec_shrink.argtypes = [C.c_void_p, C.c_int, C.c_int]
+    if hasattr(s, "kci_vec_is_search_only"):
+        s.kci_vec_is_search_only.restype = C.c_int; s.kci_vec_is_search_only.argtypes = [C.c_void_p]
+    if hasattr(s, "kci_vec_byte_floats"):
+        s.kci_vec_byte_floats.restype = C.c_int; s.kci_vec_byte_floats.argtypes = [C.c_void_p]
     if hasattr(s, "kci_vec_half_floats"):
         s.kci_vec_half_floats.restype = C.c_int; s.kci_vec_half_floats.argtypes = [C.c_void_p]
     if hasattr(s, "kci_vec_build_qg_res"):
@@ -231,6 +237,19 @@ def _lib():
         _LIB = _bind(C.CDLL(_find_lib()))
     return _LIB
 
+
+def _band(band):
+    """band of search_within(score="auto"): a finite number >= 0"""
+    try: b = float(band)
+    except (TypeError, ValueError): raise TypeError("search_within: band must be a number") from None
+    if not np.isfinite(b) or b < 0: raise ValueError("search_within: band must be a finite number, 0 or more")
+    return b
+
+def _gap_cut(scores):
+    """how many of these scores (best first, larger = nearer) to keep: up to the largest drop"""
+    if len(scores) < 2: return len(scores)
+    d = [scores[i] - scores[i + 1] for i in range(len(scores) - 1)]
+    return int(max(range(len(d)), key=lambda i: d[i])) + 1
 
 _EXACT_SMALL = 40_000_000
 _KNN_EXACT = 20_000_000_000_000   # knn_graph: count x count x dim up to here is answered by the exact search
@@ -1038,7 +1057,7 @@ class KciVec:
         return rows and (self.lib.kci_vec_is_built(self._v) != 0 or self._lists)
 
     def _halves(self):
-        return self._halves_lib() and self.lib.kci_vec_has_halves(self._v) == 1
+        return self._halves_lib() and self.lib.kci_vec_has_halves(self._v) > 0
 
     def _halves_lib(self):
         return hasattr(self.lib, "kci_vec_has_halves")
@@ -1275,6 +1294,58 @@ class KciVec:
                                "is not finished, or a query of NaN)")
         return [(int(self._ob[i]), float(self._os[i])) for i in range(n)]
 
+    def search_within(self, query, score, filter=None, limit=None, band=0.1, min_score=None):
+        """Every row at least as near as `score`, best first, none missed: score >= `score` for cosine and ip, |q - x|^2
+        <= `score` for l2. No k to choose: len() of the answer is how many such rows there are ("how many past cases
+        were like this one"). filter: as in search(). limit: at most this many (None = all). It asks search_exact()
+        for 64 rows, then 16 times as many each time the last one still passes, so the cost follows the number of rows
+        that pass. Which score marks "alike" depends on the data and the embedding model: look at the scores of a few
+        known pairs first. score="auto" (cosine only): the line is put where the scores drop the most, between the
+        nearest row and band below it. On Quora's duplicate questions (200 groups of 6 - 60 among 15,000 others,
+        multilingual-e5-small) that gave 0.94 of the returned rows right and 0.76 of the alike rows found, the count
+        off by 1 (median): as good as the best single line chosen afterwards. An index without its floats (rerank=0)
+        compares the 1-byte rows: rows near the line can then be in or out by mistake (a warning says so)."""
+        band = _band(band)
+        if min_score is not None:
+            min_score = float(min_score)
+            if not np.isfinite(min_score): raise ValueError("search_within: min_score must be a finite number")
+            if not isinstance(score, str): raise ValueError('search_within: min_score is for score="auto" (else give the line as score)')
+        if score is None or isinstance(score, bool): raise TypeError('search_within: score is a number or "auto"')
+        if limit is not None:
+            limit = int(limit)
+            if limit < 1: raise ValueError("search_within: limit must be 1 or more (None = all)")
+        auto = isinstance(score, str)
+        if auto:
+            if score != "auto": raise ValueError('search_within: score is a number or "auto"')
+            if self.metric != "cosine": raise ValueError('search_within: score="auto" is for cosine only')
+        else:
+            s = float(score)
+            if not np.isfinite(s): raise ValueError("search_within: score must be a finite number")
+        self._build_if_needed("search_within()")
+        n = int(self.count)
+        if n <= 0: return []
+        th = self.exact_threads or (0 if self._cells() > _EXACT_SMALL else 1)
+        if auto:
+            hits = self.search_exact(query, k=min(n, 64), threads=th, filter=filter)
+            if not hits or (min_score is not None and hits[0][1] < min_score): return []
+            line = hits[0][1] - band
+            hits = self._grow(query, lambda x: x >= line, filter, n, th, hits)
+            m = sum(1 for _, x in hits if x >= line)            # the band; hits[m], if any, is the first row below it
+            rows = hits[:min(m, _gap_cut([x for _, x in hits[:m + 1]]) if len(hits) > m else m)]
+            if min_score is not None: rows = [r for r in rows if r[1] >= min_score]
+            return rows[:limit]
+        cap = n if limit is None else min(n, limit)
+        near = (lambda x: x <= s) if self.metric == "l2" else (lambda x: x >= s)
+        return [h for h in self._grow(query, near, filter, cap, th) if near(h[1])][:cap]
+
+    def _grow(self, query, near, filter, cap, th, hits=None):
+        """search_exact() for 64 rows, then 16 times as many, until the last row fails `near` or `cap` rows are in."""
+        k = min(cap, 64)
+        if hits is None: hits = self.search_exact(query, k=k, threads=th, filter=filter)
+        while len(hits) >= k and near(hits[-1][1]) and k < cap:
+            k = min(k * 16, cap); hits = self.search_exact(query, k=k, threads=th, filter=filter)
+        return hits
+
     def score_exact(self, query, vectors):
         """The scores search_exact() would give these vectors if they were in the index (one row per vector, as given to
         add()): for merging vectors kept elsewhere with an answer of this index. A vector that is stored here gets the
@@ -1326,6 +1397,8 @@ class KciVec:
             raise ValueError("kci_vec: the index is closed")
         i = _id1(id, "delete")
         self._build_if_needed("delete()")
+        if hasattr(self.lib, "kci_vec_is_search_only") and self.lib.kci_vec_is_search_only(self._v):
+            raise RuntimeError("delete: the index is search-only (shrink() / search_only()); change the full index instead")
         return self.lib.kci_vec_delete(self._v, i) == 0
     def compact(self):
         self._live("compact")
@@ -1415,6 +1488,33 @@ class KciVec:
             raise RuntimeError("this libkci_vec has no kci_vec_half_floats (rebuild the library)")
         if self.lib.kci_vec_half_floats(self._v) != 0:
             raise RuntimeError("kci_vec_half_floats failed (needs a built index with floats kept in RAM)")
+
+    def byte_floats(self):
+        """Turn the retained floats into rows of 1 byte a coordinate (kci_vec_byte_floats), in place of half_floats():
+        half the memory of the halves. One way, as half_floats()."""
+        if not hasattr(self.lib, "kci_vec_byte_floats"):
+            raise RuntimeError("this libkci_vec has no kci_vec_byte_floats (rebuild the library)")
+        if self.lib.kci_vec_byte_floats(self._v) != 0:
+            raise RuntimeError("kci_vec_byte_floats failed (needs a built index with floats kept in RAM)")
+
+    def shrink(self, low_bits=4, code_dims=0, gate_dims=0, threads=0):
+        """Make the index as small as it gets, for searching only (kci_vec_shrink). Call after build(); it builds the
+        quantized graph in its memory-first form itself. One way: afterwards only searches work (with a filter too):
+        nothing can be added, deleted or rebuilt, so keep a save() of the full index if that may be needed. save()
+        then writes the small index and load() gives it back as it is. Needs rerank > 0 at creation and at least 10
+        dimensions."""
+        if not hasattr(self.lib, "kci_vec_shrink"):
+            raise RuntimeError("this libkci_vec has no kci_vec_shrink (rebuild the library)")
+        d = int(self.lib.kci_vec_dim(self._v))
+        if low_bits not in (2, 4):
+            raise ValueError("low_bits must be 2 or 4")
+        if d < 10:
+            raise ValueError("shrink() needs vectors of at least 10 dimensions")
+        cd = int(code_dims) or max(8, (d * 3 // 8 if d >= 1000 else d * 2 // 3) // 2 * 2)
+        self.build_qg(code_dims=cd, gate_dims=int(gate_dims) or max(8, cd // 4 // 2 * 2), residual=True, threads=threads)
+        if self.lib.kci_vec_shrink(self._v, int(low_bits), int(threads)) != 0:
+            raise RuntimeError("kci_vec_shrink failed (needs a built index with the floats kept in RAM: rerank > 0; no lists; out of memory?)")
+        self._searcher(reset=True)
 
     def search_only(self):
         """Give up what a quantized-graph search does not read — the int8 rows and the plain graph's layer-0 links

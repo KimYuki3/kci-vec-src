@@ -26,6 +26,17 @@ export interface SearchOptions {
   threads?: number;
 }
 export interface Hit { id: Id; score: number; }
+export interface WithinOptions {
+  /** only these ids may be answered */
+  filter?: Ids;
+  /** at most this many (default: all) */
+  limit?: number;
+  /** with 'auto': how far below the nearest row the line may go (0.1) */
+  band?: number;
+  /** with 'auto': nothing below it, [] when even the nearest is below it */
+  minScore?: number;
+  threads?: number;
+}
 export interface KnnGraph { count: number; k: number; ids: BigUint64Array; neighbors: BigUint64Array; scores: Float32Array; }
 
 export class KciVec {
@@ -41,9 +52,13 @@ export class KciVec {
   buildAsync(opts?: { threads?: number }): Promise<number>;
   search(query: Vector, k?: number, opts?: SearchOptions): Hit[];
   searchAsync(query: Vector, k?: number, opts?: SearchOptions): Promise<Hit[]>;
+  /** Every row at least as near as score (squared distance at most score for 'l2'), best first, none missed. 'auto' (cosine): the line where the scores drop the most. */
+  searchWithin(query: Vector, score: number | 'auto', opts?: WithinOptions): Hit[];
   insert(id: Id, vec: Vector): void;
   delete(id: Id): boolean;
   compact(): number;
+  /** the smallest form, for searching only (one way); save() then writes the small index */
+  shrink(opts?: { lowBits?: 2 | 4; threads?: number }): void;
   save(file: string, key?: string | Uint8Array | null): void;
   static load(file: string, key?: string | Uint8Array | null, opts?: { rerank?: number; bigint?: boolean }): KciVec;
   knnGraph(k?: number, opts?: { exact?: boolean; ef?: number; threads?: number }): KnnGraph;
@@ -105,6 +120,10 @@ export class TextIndex {
   delete(id: string): boolean;
   /** best first (larger = nearer); a text is answered once, by its best part */
   search(query: string, k?: number, opts?: { where?: Condition; filter?: Iterable<string> }): Promise<TextHit[]>;
+  /** Every text whose best part is at least as near as score (cosine), best first, each once, none missed. 'auto': the line where the scores drop the most. */
+  searchWithin(query: string, score: number | 'auto', opts?: { where?: Condition; filter?: Iterable<string>; limit?: number; band?: number; minScore?: number }): Promise<TextHit[]>;
+  /** The line for searchWithin() that best parts your examples: pairs [question, id] alike and unlike. */
+  chooseLine(alike: Array<[string, string]>, unlike: Array<[string, string]>): Promise<{ line: number; right: number; total: number }>;
   /** key: a passphrase; the index, the ids, the texts and the fields are then encrypted */
   save(dir: string, key?: string | Uint8Array | null): void;
   /** an index made with a function of your own needs it again: { embed } */

@@ -181,7 +181,7 @@ module.exports = (KciVec, lib, keyBytes) => class Store {
       throw new Error(`load: ${show(dir)} is not a saved store (meta.json ${e.code === 'ENOENT' ? 'is missing' : 'cannot be read'})`);
     }
     if (!plain(meta) || !Array.isArray(meta.ids) || !Array.isArray(meta.rows)) throw new Error('load: meta.json is damaged');
-    if (!(meta.format <= 5)) throw new Error(`load: this folder was written by a newer version (format ${show(meta.format)})`);
+    if (!(meta.format <= 6)) throw new Error(`load: this folder was written by a newer version (format ${show(meta.format)})`);
     if (meta.dense !== 'vectors' || meta.mode !== 'dense') throw new Error('load: this index was made with a language model or with words (the Python client opens it); Store holds vectors of your own');
     if (meta.ids.length && !meta.names) throw new Error('load: this index has whole-number ids (the Python client opens it); Store keeps string ids');
     const kb = meta.encrypted ? keyBytes(key) : null;

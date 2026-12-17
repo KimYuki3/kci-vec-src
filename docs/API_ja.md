@@ -108,6 +108,29 @@ for hit in lib.search("ロボット", k=3, where={"genre": "SF", "year": {"$gte"
 - `lib.set_fields(番号, {...})` で、あとから情報を付け替えられます (作り直しは起きません)。`save` で一緒に保存され、`key` を渡せば暗号化されます。
 - 自分のベクトルを渡す使い方 (`KciVec`) では、`{番号: 情報}` を自分で持ち、`filter=kci_vec.where.ids(情報の辞書, 条件)` を渡します。
 
+### 似た文章が何件あるか (線より上を全部)
+
+```python
+hits = ix.search_within("パソコンのパスワードが通らない", score=0.85)   # この点以上の文章を全部。取りこぼしなし
+print(len(hits))                                   # 似た件が過去に何件あったか
+
+hits = ix.search_within("パソコンのパスワードが通らない", score="auto")  # 線を点の並びから決める
+line, right, total = ix.choose_line(alike=[("パスワードの再設定", 12), ("ログインできない", 40)],
+                                    unlike=[("パスワードの再設定", 7), ("ログインできない", 3)])
+hits = ix.search_within("パソコンのパスワードが通らない", score="auto", min_score=line)   # 似た件が無ければ []
+```
+
+- `search(k=...)` は何であれ k 件を返します。`search_within` は似ている分だけ返します (0 件でも 2,000 件でも)。
+- 「似ている」とする点は、モデルと文章で変わります。知っている組をいくつか探して点を見るか、
+  `choose_line` に例を渡して決めてください (例は難しいものだけでなく、ふだんのものを)。似ていない例には、
+  似た件がない質問のいちばん上の答えも入れてください (「似た件なし」の点の高さが分かります)。
+- `score` は必ず渡します: 数か `"auto"` (点がいちばん大きく落ちる所を線にする)。`"auto"` は必ず何かを返します。
+  `min_score=` (自分の線) を渡すと、いちばん近い文章でも届かないとき「似た件はない」(`[]`) と答えます。
+- 数えるのは意味が似ている文章です (同じ質問の言い換え、同じ種類の件)。質問の答えを含む文章と、同じ話題で
+  答えを含まない文章は分けられません。
+- 意味の側で探します (ハイブリッドの索引でも)。`hit.score` は意味の側の点です。
+- 2 つの質問の組み合わせ (A かつ B、A または B、A だが B ではない) は、2 つの答えの番号の集合で作れます。
+
 ### 足す・消す・保存する
 
 ```python
@@ -151,6 +174,8 @@ print(len(ix2), ix2.search("在宅勤務は何日まで", k=1)[0].text)
 | `delete(id)` | 1 件消す。あれば `True` |
 | `build()` | 探せる形にする。`search` が最初に自分で呼ぶので、待つ時を自分で選びたいときだけ呼ぶ |
 | `search(query, k=5, filter=None, where=None, rerank=None, select=None, ...)` | 上の説明のとおり。`filter` は、探してよい番号の集まりか、番号 → 真偽の関数。`where` は付けた情報への条件 |
+| `search_within(query, score, filter=None, where=None, limit=None, band=0.1, min_score=None)` | (0.2.37) `score` 以上に似た文章を全部、近い順に。取りこぼしなし。`score="auto"` は点の並びから線を決める。上の節を見てください |
+| `choose_line(alike, unlike)` | (0.2.37) 自分の例 (`(質問, 番号)` の組) をいちばんよく分ける `search_within` の `score`。`(line, right, total)` を返す |
 | `candidates(query, depth_dense=50, depth_sparse=100, filter=None)` | 両方の側が見つけたものを、合わせずにそのまま返す。自分の並べ直しの道具に渡すため |
 | `tune(questions, answers, k=10)` | 正解の分かっている質問を 50 問ほど渡すと、意味の側の重みを自分の文章に合わせる。`(重み, 表)` を返す |
 | `save(path, key=None)` / `TextIndex.load(path, key=None, ...)` | 上の説明のとおり |
@@ -349,13 +374,24 @@ hits = g.search(query, k=10, ef=30)
 探すだけの索引 (あとから足したり消したりしない) なら、要らないものを手放せます。
 
 ```python
+g.save("full.kv")   # 全部入りの索引。あとで足したり消したりするかもしれないときに
+g.shrink()          # build() のあとに 1 回呼ぶだけで、いちばん小さい形になる
+g.save("small.kv")  # 小さい索引。KciVec.load("small.kv") でそのまま戻る
+hits = g.search(query, k=10, ef=100, rerank_n=100)
+```
+
+`shrink()` のあとにできるのは、探すことだけです。点は正確な値ではなく近い値で、ほとんど同じ点のものどうしは順が入れ替わることがあります。1 つずつ選びたいときは、次のように呼びます。
+
+```python
+g = KciVec.load("full.kv")   # 全部入りの索引 (量子化グラフつき) から始める
 g.half_floats()     # 並べ直し用の float を、半分の大きさ (16 ビット) にする
 g.search_only()     # 量子化グラフでの検索が読まないものを手放す
 hits = g.search(query, k=10, ef=30, rerank_n=100)
 ```
 
-- どちらも元に戻せません。呼んだあとは、`insert`・`delete`・`save` ができなくなります。保存は、呼ぶ前に済ませてください。
+- どれも元に戻せません。`shrink()` か `search_only()` のあとは、`insert`・`delete`・作り直しができません。要りそうなら、先に全部入りの索引を保存してください。`save()` は使えて、小さい索引を書き出します。前の版のライブラリでは、そのファイルを開けません。
 - `search_only()` には、`build()` と `build_qg()` を済ませた索引が要ります。呼んだあとの `search` には `rerank_n` を渡します。
+- `half_floats()` の代わりに `byte_floats()` を呼ぶと、さらに半分 (1 次元 1 バイト) になります。点は正確な値ではなく近い値になり、ごく近いものどうしの順が入れ替わることがあります。正解率 0.99 以上が要るときは `half_floats()` を使ってください。
 - もう 1 つの道は `float_mmap(path)` です。float のベクトルをファイルに移し、メモリには索引だけを残します。
 
 ### 同じベクトルが何度も出るデータ
@@ -507,6 +543,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | 関数 | |
 |---|---|
 | `search(query, k=10, ef=None, nprobe=None, rerank_n=None, filter=None, method="auto")` | 上位 `k` 件を `[(id, score)]` で返す。`method` は `"auto"` (上の節のとおり正確な答え。そうでないときは、区分け方式があればそれ、なければグラフ)、`"lists"`、`"graph"`。索引の探し方の既定は、`ef` = 測った幅、なければ max(k, 100)。`nprobe` = 32、`rerank_n` = `rerank` |
+| `search_within(query, score, filter=None, limit=None, band=0.1, min_score=None)` | (0.2.37) `score` より近い行を全部、近い順に。取りこぼしなし (cosine・ip は点が `score` 以上、l2 は距離の 2 乗が `score` 以下)。`score="auto"` (cosine) は点がいちばん大きく落ちる所を線にする。正確な答えには浮動小数が要る |
 | `search_many(queries, k=10, **kw)` | 多くの質問を順に探す。`(ids, scores)` の配列を返す |
 | `search_exact(query, k=10, threads=0, filter=None)` | 正確な答えを出す (取りこぼしなし)。recall の確かめや、取りこぼしが許されないときに。出せない索引では `RuntimeError` |
 | `score_exact(query, vectors)` | (0.2.25) 索引に入っていないベクトルに、`search_exact` が付けるはずの点数を付ける。索引の中にあるベクトルを渡すと、`search_exact` が返す点数とまったく同じになる。ほかに置いてあるベクトルを答えに合わせるときに。float を残した索引で使える |
@@ -522,7 +559,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | `compact()` | 生きているベクトルだけで作り直す。その件数を返す |
 | `save(path, key=None)` / `KciVec.load(path, key=None, rerank=100)` | 2 節を参照 |
 | `save_image(path)` / `KciVec.attach(path, rerank=100)` | 2 節を参照 |
-| `half_floats()`、`search_only()`、`float_mmap(path)` | 2 節「メモリを小さくする」を参照 |
+| `shrink()`、`half_floats()`、`byte_floats()`、`search_only()`、`float_mmap(path)` | 2 節「メモリを小さくする」を参照 |
 | `dup_stats()` | 同じ行がどれだけあるかの数字 |
 | `plain_bytes()` | メモリ上の大きさを種類ごとに: `codes`、`floats`、`derived`、`graph`、`ids`、`total` |
 | `count`、`is_built()`、`has_lists`、`close()` | |
@@ -582,7 +619,7 @@ bm.save("index.bm25.json"); bm = BM25Index.load("index.bm25.json")
 | 速いグラフ、文章の埋め込み (384 次元以上) | `M=8`、`build()`、`build_qg(2)`、`set_eps(0.05)`、`ef=150` | `eps` 0 〜 0.1、`ef` 100 〜 400。recall 0.99 なら `M=16` |
 | 区分け方式 | `build_lists()`、`search(nprobe=64, rerank_n=200)` | `nprobe` 8 〜 512、`rerank_n` 50 〜 800 |
 | 区分け方式をもっと速く | `set_probe_gap(0.25)` を足す | `gap` 0.15 〜 0.35 |
-| メモリをいちばん少なく (探すだけ) | `build()`、`build_qg(...)`、`half_floats()`、`search_only()` | `build_qg` の `code_dims`・`gate_dims` |
+| メモリをいちばん少なく (探すだけ) | `build()`、`shrink()` | `low_bits` |
 | メモリを少なく (足す・消すもする) | `build()`、`build_lists()`、最後に `float_mmap(path)` | |
 
 `ef`、`eps`、`nprobe`、`rerank_n` を大きくすると、recall は上がり、1 秒あたりに答えられる質問の数は減ります。
@@ -600,7 +637,7 @@ bm.save("index.bm25.json"); bm = BM25Index.load("index.bm25.json")
   - C では、スレッドごとに `KciVecSearcher` を 1 つ作ります。作り終えて変えていない索引なら、複数の searcher が同時に動けます。
 - **作る順番。** `build()` が先で、`build_lists()` と `build_qg()` はあとです。あとから `build()` を呼ぶと、両方とも消えます。
 - **量子化グラフ。** `insert`、`compact`、`build` で消えます。そのあとで `build_qg()` をもう一度呼んでください。
-- **元に戻せない操作。** `half_floats()`、`search_only()`、`float_mmap()` のあとは、作り直しや保存ができなくなるものがあります。要るものは先に作って、先に保存してください。
+- **元に戻せない操作。** `shrink()`、`half_floats()`、`byte_floats()`、`search_only()`、`float_mmap()` のあとは、作り直しや変更ができなくなるものがあります。要るものは先に作り、全部入りの索引を先に保存してください。
 - **保存したファイルの鍵。** 鍵をなくすと、ファイルは開けません。鍵を取り戻す方法はありません。
 - **動く環境。**
   - 配っている部品 (wheel): AVX2 のある Linux x86-64 (AVX-512 があれば使う)、Linux arm64 (64 ビットの ARM ならどれでも。0.2.33 から)、AVX2 のある Windows x86-64、macOS (Apple シリコン、AVX2 のある Intel の Mac)。
@@ -643,7 +680,7 @@ kci_vec_free(v);
 | 全部の点の近い点の一覧 | `kci_vec_knn_graph` (0.2.26。幅 0 = 既定の 3200、負の値 = 取りこぼしなし) |
 | 探す幅 | `kci_vec_calibrate`、`kci_vec_calibrate_queries`、`kci_vec_default_ef`、`kci_vec_default_rerank`、`kci_vec_set_default_ef` (`kci_vec_search_rerank` / `kci_vec_search_filtered` は `ef` に 0 を渡すと測った幅を使う)、`kci_vec_judge`、`kci_vec_judge_queries`、`kci_vec_judged`、`kci_vec_judge_off`、`kci_vec_graph_recall`、`kci_vec_unreached`、`kci_vec_searcher_set_filter_fill` |
 | 変える | `kci_vec_insert`、`kci_vec_delete`、`kci_vec_forget` (そのベクトルの跡をすべて消す)、`kci_vec_compact`、`kci_vec_squeeze` |
-| float | `kci_vec_half_floats`、`kci_vec_float_mmap`、`kci_vec_set_float_source` (並べ直しのときに、自分の保管先から float を取ってくる)、`kci_vec_set_float`、`kci_vec_get_float`、`kci_vec_row_id` (その行のベクトルの id) |
+| float | `kci_vec_half_floats`、`kci_vec_byte_floats`、`kci_vec_float_mmap`、`kci_vec_set_float_source` (並べ直しのときに、自分の保管先から float を取ってくる)、`kci_vec_set_float`、`kci_vec_get_float`、`kci_vec_row_id` (その行のベクトルの id) |
 | 保存・読み込み | `kci_vec_save`、`kci_vec_load`、`kci_vec_save_ex` / `kci_vec_load_ex` (`KCI_VEC_SAVE_NO_FLOAT`、`KCI_VEC_SAVE_RAW_KEY`) |
 | 読むだけの共有 | `kci_vec_image_save`、`kci_vec_attach`、`kci_vec_attach_mem`、`kci_vec_thaw` |
 | 探すだけの索引 | `kci_vec_search_only` |

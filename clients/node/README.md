@@ -40,6 +40,7 @@ const w = KciVec.load('my.kvec', 'a pass phrase');
 | `searchAsync(query, k, { ... })` | the same as a Promise, on a worker thread; several may run at once |
 | `where.ids(fieldsById, condition)` | the ids whose fields pass a condition, to give as `filter` (below) |
 | `insert(id, vec)`, `delete(id)`, `compact()` | change a built index. `delete` returns false when the id is not there (or already deleted); after `add()` on a built index it throws until `build()`, as `search` does |
+| `shrink({ lowBits, threads })` | after `build()`: the smallest form, for searching only. One way: afterwards nothing can be added, deleted or rebuilt, so save the full index first if you may need it. `save` then writes the small index. Scores are close, not exact |
 | `save(file, key)`, `KciVec.load(file, key, { rerank, bigint })` | `key`: a string or bytes; without it the file is not encrypted |
 | `knnGraph(k, { exact, ef, threads })` | the k nearest other ids of every id, as typed arrays |
 | `count`, `dim`, `metric`, `isBuilt`, `closed`, `close()` | |
@@ -105,10 +106,15 @@ const ix = new TextIndex({ embed: async (texts, isQuery) => vectorsFromYourModel
 | `new TextIndex({ model, embed, lang, chunk })` | `model`: another model of the hub in ONNX form. `embed`: your own function instead. `lang`: `'ja'` or `'en'` (taken from the first texts when left out; it sets the length of the parts). `chunk`: that length in characters (0 = never cut) |
 | `await add(texts, { ids, fields, replace })` | `ids` left out: `'1'`, `'2'`, ... An id that is already there is refused unless `replace: true`. A call that throws has added nothing |
 | `await search(question, k, { where, filter })` | best first; a text is answered once, by its best part. `where`: a condition on the fields (below); `filter`: the ids that may be answered |
+| `await searchWithin(question, score, { where, filter, limit, minScore })` | every text at least as alike as `score`, best first, none missed: as many as there are (how many past cases were like this one). `score: 'auto'` puts the line where the scores drop the most; with `minScore` it can answer `[]` (nothing alike) |
+| `await chooseLine(alike, unlike)` | the `score` for `searchWithin` that best parts your examples, pairs `[question, id]`: `{ line, right, total }` |
 | `get(id)`, `has(id)`, `delete(id)`, `ids()`, `size`, `model`, `lang` | |
 | `save(dir, key)`, `TextIndex.load(dir, key, { embed })` | the folder is the one the Python client writes for `TextIndex("en", mode="dense")` with string ids: with the default model either opens the other's. An index made with your own function needs it again at `load` |
 
 Searching by words and the two together (hybrid) are in the Python client only.
+
+`KciVec` has `searchWithin(query, score, { filter, limit, minScore })` too: every row at least as near as `score`
+(for `'l2'` the squared distance at most `score`), none missed.
 
 Fields beside the vectors (genre, year, owner ...): keep them yourself, ask by a condition.
 
@@ -125,10 +131,10 @@ conditions. A field name that no record has throws (a mistyped name would otherw
 Limits
 
 - Ids are whole numbers from 0. Above 2^53 - 1 give BigInt and make the index with `{ bigint: true }`.
-- `knnGraph`, `compact` and `save` block the event loop while they run; the build and the search have async forms.
+- `knnGraph`, `compact`, `shrink` and `save` block the event loop while they run; the build and the search have async forms.
 - One index belongs to one JavaScript thread (the main thread or one worker). While `searchAsync` calls are under way the index cannot be changed.
 - A filter is a set of ids, not a function; the fields themselves are not stored in the index or its file.
-- The partitioned lists, the quantized graph, and the word search and hybrid search of the Python client's text layer are not here.
+- The partitioned lists, the settings of the quantized graph, and the word search and hybrid search of the Python client's text layer are not here.
 - A file saved here is read by the Python client and the other way round (the same format and keys).
 - Marked experimental: names and defaults may still change.
 

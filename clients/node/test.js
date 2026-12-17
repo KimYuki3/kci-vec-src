@@ -280,6 +280,29 @@ for (const metric of ['cosine', 'l2', 'ip']) {
     ok(`an index with rerank: 0 warns once at its first search; one with the floats does not (${seen.length})`, seen.length === 1);
     process.removeListener('warning', on); v.close(); f.close();
   }
+  for (const metric of ['cosine', 'l2', 'ip']) {
+    // shrink(): the answers stay near the true ones, the file is smaller, writes are refused in words
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kci-vec-node-')), a = path.join(dir, 'a.kv'), b = path.join(dir, 'b.kv');
+    const v = new KciVec(DIM, { metric }); v.addMany(ids, X.subarray(0, N * DIM));
+    throws(`${metric}: shrink before build is refused`, () => v.shrink(), /not built/);
+    v.build(); v.save(a);
+    throws(`${metric}: shrink, lowBits 3`, () => v.shrink({ lowBits: 3 }), /2 or 4/);
+    v.shrink(); v.save(b, 'k');
+    const w = KciVec.load(b, 'k');
+    let h = 0, g = 0, same = true, filt = true;
+    for (let j = 0; j < 40; j++) {
+      const t = brute(X, N, DIM, Q(j), K, metric), x = v.search(Q(j), K), y = v.search(Q(j), K, { method: 'graph', ef: 200 });
+      h += share(x.map((e) => e.id), t); g += share(y.map((e) => e.id), t);
+      same = same && JSON.stringify(x) === JSON.stringify(w.search(Q(j), K)) && JSON.stringify(y) === JSON.stringify(w.search(Q(j), K, { method: 'graph', ef: 200, rerankN: 200 }));
+      filt = filt && v.search(Q(j), K, { method: 'graph', ef: 100, filter: ids.filter((i) => i % 3 === 0) }).every((e) => e.id % 3 === 0);
+    }
+    const as = await Promise.all([0, 1, 2, 3].map((j) => w.searchAsync(Q(j), K, { method: 'graph', ef: 200, rerankN: 200 })));
+    ok(`${metric}: after shrink() the true ${K} (default ${(h / 40).toFixed(3)}, graph ${(g / 40).toFixed(3)})`, h / 40 >= 0.97 && g / 40 >= 0.95 && filt && v.search(Q(0), K, { method: 'graph', rerankN: 0 }).length === K);
+    ok(`${metric}: saved and loaded, the same answers (${fs.statSync(a).size} -> ${fs.statSync(b).size} bytes)`, same && as.every((r, j) => JSON.stringify(r) === JSON.stringify(v.search(Q(j), K, { method: 'graph', ef: 200, rerankN: 200 }))));
+    ok(`${metric}: and a smaller file`, fs.statSync(b).size < fs.statSync(a).size * 0.85);
+    for (const [nm, fn] of [['insert', () => w.insert(90000, Q(0))], ['delete', () => w.delete(1)], ['add', () => w.add(90000, Q(0))], ['build', () => w.build()], ['compact', () => w.compact()], ['shrink', () => w.shrink()]]) throws(`${metric}: ${nm} after shrink is refused`, fn, /search-only/);
+    v.close(); w.close(); fs.rmSync(dir, { recursive: true, force: true });
+  }
   assert.ok(nok > 0);
   console.log(process.exitCode ? 'test.js: SOME FAILED' : `test.js: all OK (${nok})`);
 })();

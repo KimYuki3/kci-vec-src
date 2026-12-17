@@ -271,45 +271,156 @@ module.exports = (KciVec, lib, keyBytes) => class TextIndex {
     if (!query.trim()) throw new RangeError('search: the question is empty');
     if (typeof k !== 'number' || !Number.isInteger(k) || k < 1) throw new RangeError(`search: k must be a whole number from 1, not ${String(k)}`);
     if (!plain(opts)) throw new TypeError('search: the options must be an object such as { where: {...} }');
-    const pass = () => {            // the numbers inside that may be answered, or null for all
-      let ds = null;
-      if (opts.filter != null) {
-        if (typeof opts.filter === 'string' || typeof opts.filter[Symbol.iterator] !== 'function') throw new TypeError('search: filter must be an array or a Set of ids');
-        ds = new Set();
-        for (const id of opts.filter) { const d = this.#num.get(id); if (d !== undefined) ds.add(d); }
-      }
-      if (opts.where != null) {
-        const by = new Map();
-        for (const d of this.#name.keys()) by.set(d, this.#fields.get(d) || {});
-        const ok = new Set(where.ids(by, opts.where));
-        ds = ds === null ? ok : new Set(Array.from(ds).filter((d) => ok.has(d)));
-      }
-      return ds;
-    };
+    const pass = () => this.#pass(opts, 'search');
     pass();                                                     // a wrong filter or field name: said before the model runs
     if (!this.#vec || !this.#num.size) return [];
     const q = (await this.#vectors([query], true, 'search'))[0];
     const ds = pass();                                          // again: texts may have come or gone while the model ran
     if (!this.#vec || !this.#num.size || (ds !== null && !ds.size)) return [];
     if (q.length !== this.dim) throw new RangeError(`search: the question's vector has ${q.length} numbers, those in the index ${this.dim}`);
-    let rows = null, total = this.#rows.size;
-    if (ds !== null) { rows = []; for (const d of ds) for (const r of this.#docRows.get(d) || []) rows.push(r); total = rows.length; }
+    const [rows, total] = this.#rowsOf(ds);
     if (!total) return [];
     this.#ready();
     const want = Math.min(k, ds === null ? this.#num.size : ds.size);
     for (let kk = Math.min(total, want * 3); ; kk = Math.min(total, kk * 4)) {
-      const hits = this.#vec.search(q, kk, rows === null ? {} : { filter: rows });
-      const best = new Map();
-      for (const h of hits) {
-        const r = this.#rows.get(Number(h.id));
-        if (r && !best.has(r[0])) best.set(r[0], [h.score, r[1], r[2]]);
-      }
+      const best = this.#best(this.#vec.search(q, kk, rows === null ? {} : { filter: rows }));
       if (best.size >= want || kk >= total) {
-        return Array.from(best.entries()).slice(0, k).map(([d, [score, a, e]]) => ({
-          id: this.#name.get(d), score, text: Array.from(this.#texts.get(d) ?? '').slice(a, e).join(''), span: [a, e], fields: { ...(this.#fields.get(d) || {}) },
-        }));
+        return Array.from(best.entries()).slice(0, k).map((x) => this.#hit(x));
       }
     }
+  }
+
+  // the numbers inside that may be answered (filter and where of opts), or null for all
+  #pass(opts, what) {
+    let ds = null;
+    if (opts.filter != null) {
+      if (typeof opts.filter === 'string' || typeof opts.filter[Symbol.iterator] !== 'function') throw new TypeError(`${what}: filter must be an array or a Set of ids`);
+      ds = new Set();
+      for (const id of opts.filter) { const d = this.#num.get(id); if (d !== undefined) ds.add(d); }
+    }
+    if (opts.where != null) {
+      const by = new Map();
+      for (const d of this.#name.keys()) by.set(d, this.#fields.get(d) || {});
+      const ok = new Set(where.ids(by, opts.where));
+      ds = ds === null ? ok : new Set(Array.from(ds).filter((d) => ok.has(d)));
+    }
+    return ds;
+  }
+  // the rows of those texts (null = all) and how many rows that is
+  #rowsOf(ds) {
+    if (ds === null) return [null, this.#rows.size];
+    const rows = [];
+    for (const d of ds) for (const r of this.#docRows.get(d) || []) rows.push(r);
+    return [rows, rows.length];
+  }
+  // parts, best first -> Map: number inside -> [score, start, end] of its best part
+  #best(hits) {
+    const best = new Map();
+    for (const h of hits) {
+      const r = this.#rows.get(Number(h.id));
+      if (r && !best.has(r[0])) best.set(r[0], [h.score, r[1], r[2]]);
+    }
+    return best;
+  }
+  #hit([d, [score, a, e]]) {
+    return { id: this.#name.get(d), score, text: Array.from(this.#texts.get(d) ?? '').slice(a, e).join(''), span: [a, e], fields: { ...(this.#fields.get(d) || {}) } };
+  }
+
+  /**
+   * Every text whose best part is at least as near to the question as score (cosine), best first, none
+   * missed; each text once, at its best part: await ix.searchWithin('...', 0.85) -> hits as search() gives (score must
+   * be given, as in the Python client: no line fits every data; chooseLine() finds one from your pairs). No k to
+   * choose: the answer's length is how many texts are that alike ("how many past cases were like this one").
+   * score 'auto': the line goes where the texts' scores drop the most, between the nearest and opts.band (0.1) below
+   * it. opts: where, filter (as in search), limit (at most this many), minScore (with 'auto': no text below it, [] when
+   * even the nearest is below it; give it the line chooseLine() found). As search_within() of the Python client.
+   */
+  async searchWithin(query, score, opts = {}) {
+    if (score === undefined || score === null) throw new RangeError("searchWithin: give the line as score (or 'auto'): which score means alike depends on the model and the texts; chooseLine() finds one from a few pairs you label");
+    if (typeof query !== 'string') throw new TypeError('searchWithin: the question must be a string');
+    if (!query.trim()) throw new RangeError('searchWithin: the question is empty');
+    if (!plain(opts)) throw new TypeError('searchWithin: the options must be an object such as { where: {...} }');
+    const auto = score === 'auto';
+    if (!auto && (typeof score !== 'number' || !Number.isFinite(score))) throw new TypeError("searchWithin: score must be a finite number or 'auto'");
+    const band = KciVec.withinHelp.bandOf(opts.band, 'searchWithin');
+    let minScore = null;
+    if (opts.minScore != null) {
+      if (typeof opts.minScore !== 'number' || !Number.isFinite(opts.minScore)) throw new TypeError('searchWithin: minScore must be a finite number');
+      if (!auto) throw new RangeError("searchWithin: minScore is for score 'auto' (else give the line as score)");
+      minScore = opts.minScore;
+    }
+    if (opts.limit != null && !(Number.isInteger(opts.limit) && opts.limit >= 1)) throw new RangeError('searchWithin: limit must be a whole number from 1');
+    const pass = () => this.#pass(opts, 'searchWithin');
+    pass();
+    if (!this.#vec || !this.#num.size) return [];
+    const q = (await this.#vectors([query], true, 'searchWithin'))[0];
+    const ds = pass();
+    if (!this.#vec || !this.#num.size || (ds !== null && !ds.size)) return [];
+    const [rows, total] = this.#rowsOf(ds);
+    if (!total) return [];
+    this.#ready();
+    const so = rows === null ? {} : { filter: rows };
+    let lst;
+    if (auto) {
+      const top = this.#vec.search(q, 1, { ...so, method: 'exact' });
+      if (!top.length || (minScore !== null && top[0].score < minScore)) return [];
+      const parts = this.#vec.searchWithin(q, top[0].score - band, so);
+      const m = this.#best(parts).size;
+      let best;                                  // the band's texts and the first text below it: that drop counts too
+      for (let kk = Math.min(total, parts.length + 1); ; kk = Math.min(total, kk * 4)) {
+        best = this.#best(this.#vec.search(q, kk, { ...so, method: 'exact' }));
+        if (best.size > m || kk >= total) break;
+      }
+      lst = Array.from(best.entries());
+      const sc = lst.slice(0, m + 1).map(([, [x]]) => x);
+      lst = lst.slice(0, lst.length > m ? Math.min(m, KciVec.withinHelp.gapCut(sc)) : m);
+      if (minScore !== null) lst = lst.filter(([, [x]]) => x >= minScore);
+    } else {
+      lst = Array.from(this.#best(this.#vec.searchWithin(q, score, so)).entries());
+    }
+    if (opts.limit != null) lst = lst.slice(0, opts.limit);
+    return lst.map((x) => this.#hit(x));
+  }
+
+  /**
+   * The score for searchWithin() that best parts your own examples: await ix.chooseLine(alike, unlike)
+   * -> { line, right, total }. alike: pairs [question, id] whose text you call alike to the question; unlike: pairs
+   * that are not. Each pair is scored as searchWithin() scores that text (its best part). line: half way between the
+   * scores it separates; right: how many of your pairs fall on the right side of it. Give ordinary examples, as they
+   * come, not only the hardest (those give a line too high). Among the unlike pairs, include the top answer of a
+   * question that has nothing alike: that tells it how high "nothing alike" reaches. As choose_line() of the Python client.
+   */
+  async chooseLine(alike, unlike) {
+    const list = (x, what) => {
+      if (x == null || typeof x === 'string' || typeof x[Symbol.iterator] !== 'function') throw new TypeError(`chooseLine: ${what} must be an array of [question, id] pairs`);
+      const a = Array.from(x);
+      for (const p of a) if (!Array.isArray(p) || p.length !== 2 || typeof p[0] !== 'string') throw new TypeError(`chooseLine: each ${what} pair must be [question, id] with the question a string`);
+      return a;
+    };
+    const al = list(alike, 'alike'), un = list(unlike, 'unlike');
+    if (!al.length || !un.length) throw new RangeError('chooseLine: give at least one alike and one unlike pair');
+    for (const [, id] of al.concat(un)) if (!this.#num.has(id)) throw new RangeError(`chooseLine: no text ${JSON.stringify(id)}`);
+    const qs = Array.from(new Set(al.concat(un).map(([q]) => q)));
+    const vs = await this.#vectors(qs, true, 'chooseLine');
+    const qv = new Map(qs.map((q, i) => [q, vs[i]]));
+    this.#ready();
+    const one = ([q, id]) => {
+      const d = this.#num.get(id);
+      if (d === undefined) throw new RangeError(`chooseLine: no text ${JSON.stringify(id)} (deleted while the model ran)`);
+      return this.#vec.search(qv.get(q), 1, { filter: this.#docRows.get(d), method: 'exact' })[0].score;
+    };
+    const a = al.map(one), u = un.map(one);
+    const c = Array.from(new Set(a.concat(u))).sort((x, y) => x - y);
+    let best = null;
+    const tryLine = (ln) => {
+      const right = a.filter((x) => x >= ln).length + u.filter((x) => x < ln).length;
+      if (best === null || right > best.right) best = { line: ln, right };
+    };
+    for (let i = 0; i < c.length; i++) {                   // below the lowest, and just above each score
+      if (i === 0) tryLine(c[0] - 1e-6);
+      tryLine(i + 1 < c.length ? (c[i] + c[i + 1]) / 2 : c[i] + 1e-6);
+    }
+    return { line: best.line, right: best.right, total: a.length + u.length };
   }
 
   /**
@@ -359,7 +470,7 @@ module.exports = (KciVec, lib, keyBytes) => class TextIndex {
       throw new Error(`load: ${show(dir)} is not a saved index (meta.json ${e.code === 'ENOENT' ? 'is missing' : 'cannot be read'})`);
     }
     if (!plain(meta) || !Array.isArray(meta.ids) || !Array.isArray(meta.rows)) throw new Error('load: meta.json is damaged');
-    if (!(meta.format <= 5)) throw new Error(`load: this folder was written by a newer version (format ${show(meta.format)})`);
+    if (!(meta.format <= 6)) throw new Error(`load: this folder was written by a newer version (format ${show(meta.format)})`);
     if (meta.dense === 'vectors') throw new Error('load: this folder holds vectors of your own: open it with Store.load');
     if (meta.mode !== 'dense') throw new Error(`load: this index searches by words too (mode ${show(meta.mode)}): the Python client opens it; the Node client searches by meaning only`);
     if (meta.ids.length && !meta.names) throw new Error('load: this index has whole-number ids (the Python client opens it); the Node client keeps string ids');

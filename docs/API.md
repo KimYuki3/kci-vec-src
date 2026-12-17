@@ -112,6 +112,29 @@ for hit in lib.search("robots in space", k=3, where={"genre": "scifi", "year": {
 - `lib.set_fields(id, {...})` changes the fields of a text; nothing is built again. `save` keeps them (encrypted when a key is given).
 - With your own vectors (`KciVec`): keep `{id: fields}` yourself and pass `filter=kci_vec.where.ids(fields_by_id, condition)`.
 
+### How many texts are alike (every one above a line)
+
+```python
+hits = ix.search_within("my laptop password does not work", score=0.85)   # every text at least this alike, none missed
+print(len(hits))                                     # how many past cases were like this one
+
+hits = ix.search_within("my laptop password does not work", score="auto")  # the line is chosen from the scores
+line, right, total = ix.choose_line(alike=[("password reset", 12), ("cannot log in", 40)],
+                                    unlike=[("password reset", 7), ("cannot log in", 3)])
+hits = ix.search_within("my laptop password does not work", score="auto", min_score=line)   # [] when nothing is alike
+```
+
+- `search(k=...)` returns k texts whatever they are; `search_within` returns as many as are alike: 0, 3 or 2,000.
+- The score that means "alike" depends on the model and on your texts. Look at the scores of a few pairs you know, or let
+  `choose_line` find it from your examples (ordinary ones, as they come, not only the hardest). Among the unlike pairs,
+  include the top answer of a question that has nothing alike: that tells it how high "nothing alike" reaches.
+- `score` is always given: a number, or `"auto"` (the line where the scores drop the most). `"auto"` always returns
+  something; with `min_score=` (your own line) it answers "nothing alike" (`[]`) when even the nearest is below it.
+- It counts texts alike in meaning (the same question asked again, the same kind of case). It does not tell the texts
+  that hold the answer to a question from texts on the same topic that do not.
+- It uses the meaning side, also in a hybrid index; `hit.score` is the meaning side's score.
+- To combine two questions (A and B, A or B, A but not B), take the sets of ids of two answers.
+
 ### Add, delete, save
 
 ```python
@@ -155,6 +178,8 @@ print(len(ix2), ix2.search("how many days of remote work?", k=1)[0].text)
 | `delete(id)` | remove one; `True` if it was there |
 | `build()` | make the index searchable. `search` calls it by itself the first time; call it yourself only to choose when the waiting happens |
 | `search(query, k=5, filter=None, where=None, rerank=None, select=None, ...)` | as above. `filter`: the set of numbers that may be returned, or a function number -> bool. `where`: a condition on the fields |
+| `search_within(query, score, filter=None, where=None, limit=None, band=0.1, min_score=None)` | (0.2.37) every text at least as alike as `score`, best first, none missed. `score="auto"` chooses the line from the scores. See above |
+| `choose_line(alike, unlike)` | (0.2.37) the `score` for `search_within` that best parts your examples, pairs `(question, id)`. Returns `(line, right, total)` |
 | `candidates(query, depth_dense=50, depth_sparse=100, filter=None)` | what each side found, unmerged, for a re-ranker of your own |
 | `tune(questions, answers, k=10)` | given about 50 questions whose right answers you know, fits the meaning side's weight to your texts. Returns `(weight, table)` |
 | `save(path, key=None)` / `TextIndex.load(path, key=None, ...)` | as above |
@@ -354,13 +379,24 @@ hits = g.search(query, k=10, ef=30)
 An index that is only searched (nothing added or deleted later) can give up what it does not need.
 
 ```python
+g.save("full.kv")   # the full index, if you may want to add or delete later
+g.shrink()          # after build(): the smallest form, in one call
+g.save("small.kv")  # the small index; KciVec.load("small.kv") gives it back as it is
+hits = g.search(query, k=10, ef=100, rerank_n=100)
+```
+
+After `shrink()` only searches work. The scores are close, not exact: two nearly equal results may swap. The step-by-step way keeps more choices:
+
+```python
+g = KciVec.load("full.kv")   # the full index, with its quantized graph
 g.half_floats()     # the floats for the exact pass become 16-bit: half the size
 g.search_only()     # gives up what a quantized-graph search does not read
 hits = g.search(query, k=10, ef=30, rerank_n=100)
 ```
 
-- Neither can be undone. After them `insert`, `delete` and `save` no longer work: save before you call them.
+- None of these can be undone. After `shrink()` or `search_only()`, `insert`, `delete` and every build are refused: save the full index first if you may need it. `save()` still works and writes the small index; a version of the library from before this one refuses that file.
 - `search_only()` needs an index with `build()` and `build_qg()` done. Afterwards pass `rerank_n` to `search`.
+- `byte_floats()` in place of `half_floats()` is half the size again (1 byte a coordinate). The scores are then close, not exact, and a few near ties may swap. Use `half_floats()` when you need recall of 0.99 and more.
 - The other way is `float_mmap(path)`: the float vectors move to a file and only the index stays in memory.
 
 ### Data where the same vector repeats
@@ -512,6 +548,7 @@ Which values suit depends on the data. Decide while measuring recall.
 | Function | |
 |---|---|
 | `search(query, k=10, ef=None, nprobe=None, rerank_n=None, filter=None, method="auto")` | the top `k` as `[(id, score)]`. `method`: `"auto"` (the exact answer where the section above says so; otherwise the lists if built, else the graph), `"lists"`, `"graph"`. Defaults of the index's own search: `ef` = the measured width, or max(k, 100); `nprobe` = 32; `rerank_n` = `rerank` |
+| `search_within(query, score, filter=None, limit=None, band=0.1, min_score=None)` | (0.2.37) every row at least as near as `score` (cosine / ip: score at least `score`; l2: squared distance at most `score`), best first, none missed. `score="auto"` (cosine): the line where the scores drop the most. Needs the floats for the exact answer |
 | `search_many(queries, k=10, **kw)` | many queries, one after another. Returns the arrays `(ids, scores)` |
 | `search_exact(query, k=10, threads=0, filter=None)` | the exact answer: no row is missed. For checking recall, or when a miss is not acceptable. `RuntimeError` when the index cannot give it |
 | `score_exact(query, vectors)` | (0.2.25) the scores `search_exact` would give these vectors if they were in the index: a vector stored in the index gets exactly the score `search_exact` returns for it. For merging vectors kept elsewhere with an answer. Needs the floats |
@@ -527,7 +564,7 @@ Which values suit depends on the data. Decide while measuring recall.
 | `compact()` | rebuild from the live vectors. Returns how many |
 | `save(path, key=None)` / `KciVec.load(path, key=None, rerank=100)` | see section 2 |
 | `save_image(path)` / `KciVec.attach(path, rerank=100)` | see section 2 |
-| `half_floats()`, `search_only()`, `float_mmap(path)` | see "Using less memory" in section 2 |
+| `shrink()`, `half_floats()`, `byte_floats()`, `search_only()`, `float_mmap(path)` | see "Using less memory" in section 2 |
 | `dup_stats()` | how many rows are copies of another |
 | `plain_bytes()` | bytes in memory by kind: `codes`, `floats`, `derived`, `graph`, `ids`, `total` |
 | `count`, `is_built()`, `has_lists`, `close()` | |
@@ -587,7 +624,7 @@ Prepare a few hundred of your own queries, compare with the answers of `search_e
 | Fast graph, text embeddings (384 dimensions and up) | `M=8`, `build()`, `build_qg(2)`, `set_eps(0.05)`, `ef=150` | `eps` 0 .. 0.1, `ef` 100 .. 400. For recall 0.99: `M=16` |
 | Partitioned lists | `build_lists()`, `search(nprobe=64, rerank_n=200)` | `nprobe` 8 .. 512, `rerank_n` 50 .. 800 |
 | Faster lists | add `set_probe_gap(0.25)` | `gap` 0.15 .. 0.35 |
-| Least memory (search only) | `build()`, `build_qg(...)`, `half_floats()`, `search_only()` | `code_dims`, `gate_dims` of `build_qg` |
+| Least memory (search only) | `build()`, `shrink()` | `low_bits` |
 | Less memory (with adds and deletes) | `build()`, `build_lists()`, then `float_mmap(path)` | |
 
 Raising `ef`, `eps`, `nprobe` or `rerank_n` raises recall and lowers the number of queries answered per second.
@@ -605,7 +642,7 @@ Taking the top 100 (`k=100`) needs a larger `ef` than taking the top 10.
   - In C, make one `KciVecSearcher` per thread. On an index that is built and not being changed, several searchers can run at once.
 - **Build order.** `build()` first, `build_lists()` and `build_qg()` after. A later `build()` drops both.
 - **Quantized graph.** Dropped by `insert`, `compact` and `build`. Call `build_qg()` again after them.
-- **One-way operations.** After `half_floats()`, `search_only()` or `float_mmap()` some rebuilds and saves no longer work. Build and save what you need first.
+- **One-way operations.** After `shrink()`, `half_floats()`, `byte_floats()`, `search_only()` or `float_mmap()` some rebuilds and changes no longer work. Build what you need first, and save the full index first.
 - **The key of a saved file.** Without the key the file cannot be opened. There is no way to recover a key.
 - **Where it runs.**
   - The distributed wheels: Linux x86-64 with AVX2 (AVX-512 where present), Linux arm64 (any 64-bit ARM, from 0.2.33), Windows x86-64 with AVX2, macOS (Apple silicon; Intel Macs with AVX2).
@@ -648,10 +685,10 @@ Return values:
 | The nearest neighbours of every vector | `kci_vec_knn_graph` (0.2.26; width 0 = the default 3200, negative = exact) |
 | Search width | `kci_vec_calibrate`, `kci_vec_calibrate_queries`, `kci_vec_default_ef`, `kci_vec_default_rerank`, `kci_vec_set_default_ef` (`kci_vec_search_rerank` / `kci_vec_search_filtered` with `ef` 0 use the calibrated width), `kci_vec_judge`, `kci_vec_judge_queries`, `kci_vec_judged`, `kci_vec_judge_off`, `kci_vec_graph_recall`, `kci_vec_unreached`, `kci_vec_searcher_set_filter_fill` |
 | Change | `kci_vec_insert`, `kci_vec_delete`, `kci_vec_forget` (removes every trace of that vector), `kci_vec_compact`, `kci_vec_squeeze` |
-| Floats | `kci_vec_half_floats`, `kci_vec_float_mmap`, `kci_vec_set_float_source` (fetch the floats from your own store for the exact pass), `kci_vec_set_float`, `kci_vec_get_float`, `kci_vec_row_id` (the id of the vector in a row) |
+| Floats | `kci_vec_half_floats`, `kci_vec_byte_floats`, `kci_vec_float_mmap`, `kci_vec_set_float_source` (fetch the floats from your own store for the exact pass), `kci_vec_set_float`, `kci_vec_get_float`, `kci_vec_row_id` (the id of the vector in a row) |
 | Save, load | `kci_vec_save`, `kci_vec_load`, `kci_vec_save_ex` / `kci_vec_load_ex` (`KCI_VEC_SAVE_NO_FLOAT`, `KCI_VEC_SAVE_RAW_KEY`) |
 | Read-only sharing | `kci_vec_image_save`, `kci_vec_attach`, `kci_vec_attach_mem`, `kci_vec_thaw` |
-| Search-only index | `kci_vec_search_only` |
+| Search-only index | `kci_vec_shrink`, `kci_vec_search_only` |
 | Learning from a query sample (experimental) | `kci_vec_bridge`, `kci_vec_learn`, `kci_vec_learn_pack`, `kci_vec_has_learned`, `kci_vec_search_learned`, `kci_vec_searcher_set_learned_seeds` / `_pages` / `_hot`, `kci_vec_vote_set`, `kci_vec_vote_short`, `kci_vec_search_voted`, `kci_vec_search_voted_short` |
 | Memory | `kci_vec_protect` (asks the OS to keep the vectors out of core dumps and swap, as far as it can), `kci_vec_plain_bytes` |
 | Information | `kci_vec_count`, `kci_vec_dim`, `kci_vec_is_built`, `kci_vec_metric`, `kci_vec_is_l2`, `kci_vec_dup_stats` |

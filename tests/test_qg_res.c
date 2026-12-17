@@ -49,6 +49,13 @@ int main(void){
         CHECK(kci_vec_build_qg_res(v,64,32,0)==0, "build_qg_res");
         int64_t b1=kci_vec_qg_bytes(v);
         CHECK(b1>0 && b1<b0, "blocks %lld -> %lld bytes", (long long)b0, (long long)b1);
+        { setenv("KCI_VEC_QG_WIDE","1",1); CHECK(kci_vec_build_qg_res(v,64,32,0)==0 && v->qg->res==1, "the wider block"); unsetenv("KCI_VEC_QG_WIDE");
+          int64_t bw=kci_vec_qg_bytes(v); s=kci_vec_searcher_new(v); double rw=recall(s,gt,60,0,a0); kci_vec_searcher_free(s);
+          CHECK(kci_vec_save(v,"_qr.kv",key,32)==0, "save, wider block"); KciVec *w=kci_vec_load("_qr.kv",key,32); CHECK(w && w->qg && w->qg->res==1, "load, wider block");
+          if(w){ s=kci_vec_searcher_new(w); recall(s,gt,60,0,a1); kci_vec_searcher_free(s); kci_vec_free(w); CHECK(memcmp(a0,a1,sizeof a0)==0, "wider block: the loaded index answers the same"); }
+          CHECK(kci_vec_build_qg_res(v,64,32,0)==0 && v->qg->res==2 && kci_vec_qg_bytes(v)==b1 && b1<bw, "the tight block: %lld -> %lld", (long long)bw, (long long)b1);
+          s=kci_vec_searcher_new(v); double rt=recall(s,gt,60,0,NULL); kci_vec_searcher_free(s); CHECK(rt>rw-0.01, "recall %.4f wide, %.4f tight", rw, rt);
+          printf("wide -> tight: %lld -> %lld KB, recall %.4f -> %.4f\n", (long long)(bw>>10), (long long)(b1>>10), rw, rt); }
         s=kci_vec_searcher_new(v); double r1=recall(s,gt,60,0,a0), f1=recall(s,gtf,60,1,NULL);
         CHECK(kci_vec_searcher_set_qg_exact(s,0)==0 && recall(s,gt,60,0,a1)==r1 && memcmp(a0,a1,sizeof a0)==0, "qg_exact 0 is taken as 2");
         kci_vec_searcher_free(s);
@@ -77,9 +84,10 @@ int main(void){
         KciVec *w=kci_vec_attach_mem(img,(size_t)len); CHECK(w!=NULL, "attach_mem"); kci_vec_free(w);
         int found=0;
         for(long o=0;o+(long)sizeof(KvImgG)<=len && !found;o+=8) if(!memcmp(img+o,"KCIVIGR1",8)){ KvImgG x; memcpy(&x,img+o,sizeof x);
-            CHECK(x.pad==1, "the image carries the residual flag");
+            CHECK(x.pad==2, "the image carries the residual flag");
             x.pad=0; memcpy(img+o,&x,sizeof x); w=kci_vec_attach_mem(img,(size_t)len); CHECK(w==NULL, "flag 0: refused"); kci_vec_free(w);
-            x.pad=2; memcpy(img+o,&x,sizeof x); w=kci_vec_attach_mem(img,(size_t)len); CHECK(w==NULL, "flag 2: refused"); kci_vec_free(w); found=1; }
+            x.pad=1; memcpy(img+o,&x,sizeof x); w=kci_vec_attach_mem(img,(size_t)len); CHECK(w==NULL, "flag 1 (the wider block): refused"); kci_vec_free(w);
+            x.pad=3; memcpy(img+o,&x,sizeof x); w=kci_vec_attach_mem(img,(size_t)len); CHECK(w==NULL, "flag 3: refused"); kci_vec_free(w); found=1; }
         CHECK(found, "graph part found"); free(img); } }
     free(base); free(qry); remove("_qr.kv"); remove("_qr.kvimg");
     if(fails){ printf("%d FAILED\n", fails); return 1; }

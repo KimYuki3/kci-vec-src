@@ -41,6 +41,19 @@ function ids64(ids, what) {
   for (let i = 0; i < a.length; i++) out[i] = id1(a[i], what);
   return out;
 }
+// for searchWithin (here and in text.js), as the Python client
+const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+function bandOf(b, what) {
+  if (b === undefined || b === null) return 0.1;
+  if (typeof b !== 'number' || !Number.isFinite(b) || b < 0) throw new RangeError(`${what}: band must be a finite number, 0 or more`);
+  return b;
+}
+function gapCut(scores) {        // how many of these scores (best first, larger = nearer) to keep: up to the largest drop
+  if (scores.length < 2) return scores.length;
+  let at = 0;
+  for (let i = 1; i < scores.length - 1; i++) if (scores[i] - scores[i + 1] > scores[at] - scores[at + 1]) at = i;
+  return at + 1;
+}
 function int1(x, what, lo, hi) {
   if (typeof x !== 'number' || !Number.isInteger(x) || x < lo || x > hi) throw new RangeError(`${what} must be a whole number ${lo} .. ${hi}, not ${String(x)}`);
   return x;
@@ -95,7 +108,9 @@ class KciVec {
     this.#h = lib.create(dim, M, efc, METRICS.indexOf(metric), mx, this.#rerank > 0, !!opts.dedup);
   }
 
-  #info() { const x = lib.info(this.#live()); return { count: x[0], dim: x[1], metric: x[2], built: x[3] !== 0, floats: x[4] === 1, proof: x[5] === 1, ef: x[6], rerank: x[7], unreached: x[8] }; }
+  #info() { const x = lib.info(this.#live()); return { count: x[0], dim: x[1], metric: x[2], built: x[3] !== 0, floats: x[4] === 1, proof: x[5] === 1, ef: x[6], rerank: x[7], unreached: x[8], rows: x[9] > 0, fixed: x[10] !== 0 }; }
+  // after shrink(), or an index loaded from such a file: said in words, before anything is tried
+  #changeable(what) { if (this.#info().fixed) throw new Error(`${what}: the index is search-only (shrink()); change the full index instead`); }
   #live() { if (!this.#h) throw new Error('kci_vec: the index is closed'); return this.#h; }
   #id(b) {
     if (this.#big) return b;
@@ -132,6 +147,7 @@ class KciVec {
   }
 
   #rows(u, x, ins, what) {
+    this.#changeable(what);
     const r = lib.add(this.#live(), u, x, ins);
     if (r >= 0) return;
     if (r <= -2e9) throw new Error(`${what}: the index keeps no floats (rerank: 0); insert needs them`);
@@ -147,10 +163,12 @@ class KciVec {
   }
   /** Build the graph. Returns the seconds it took. Blocks until done: see buildAsync. threads: 0 = all cores. */
   build(opts = {}) {
+    this.#changeable('build');
     return this.#built(lib.build(this.#live(), opts.threads === undefined ? 0 : int1(opts.threads, 'threads', 0, 1024), this.#rerank));
   }
   /** As build(), on a worker thread: a Promise of the seconds. Until it settles every other call on this index throws. */
   async buildAsync(opts = {}) {
+    this.#changeable('buildAsync');
     return this.#built(await lib.buildAsync(this.#live(), opts.threads === undefined ? 0 : int1(opts.threads, 'threads', 0, 1024), this.#rerank));
   }
 
@@ -167,6 +185,55 @@ class KciVec {
   async searchAsync(query, k = 10, opts = {}) {
     const p = this.#plan(query, k, opts);
     return p ? this.#hits(await lib.searchAsync(...p), p[3]) : [];
+  }
+
+  /**
+   * Every row at least as near as score, best first, none missed: score >= score for 'cosine' and 'ip',
+   * the squared distance <= score for 'l2'. No k to choose: the answer's length is how many rows are that alike.
+   * score: 'auto' ('cosine' only) puts the line where the scores drop the most, between the nearest row and opts.band
+   * (0.1) below it. opts: filter (as in search), limit (at most this many), minScore (with 'auto': nothing below it,
+   * [] when even the nearest row is below it). As search_within() of the Python client.
+   */
+  searchWithin(query, score, opts = {}) {
+    if (!plain(opts)) throw new TypeError('searchWithin: the options must be an object such as { limit: 100 }');
+    const band = bandOf(opts.band, 'searchWithin');
+    const auto = score === 'auto';
+    if (!auto && (typeof score !== 'number' || !Number.isFinite(score))) throw new TypeError("searchWithin: score must be a finite number or 'auto'");
+    let minScore = null;
+    if (opts.minScore != null) {
+      if (typeof opts.minScore !== 'number' || !Number.isFinite(opts.minScore)) throw new TypeError('searchWithin: minScore must be a finite number');
+      if (!auto) throw new RangeError("searchWithin: minScore is for score 'auto' (else give the line as score)");
+      minScore = opts.minScore;
+    }
+    const limit = opts.limit == null ? null : int1(opts.limit, 'limit', 1, 16000000);
+    const inf = this.#info();
+    if (auto && inf.metric !== 0) throw new RangeError("searchWithin: score 'auto' is for the cosine index only");
+    const n = inf.count;
+    if (n === 0) return [];
+    const near = inf.metric === 1 ? (x) => x <= score : (x) => x >= score;
+    const so = { method: 'exact' };
+    if (opts.filter != null) so.filter = opts.filter;
+    if (opts.threads !== undefined) so.threads = opts.threads;
+    // 64 rows, then 16 times as many while the last still passes (one exact pass costs little more for more rows)
+    const grow = (ok, cap, hits) => {
+      let k = Math.min(cap, 64);
+      if (!hits) hits = this.search(query, k, so);
+      while (hits.length >= k && ok(hits[hits.length - 1].score) && k < cap) { k = Math.min(k * 16, cap); hits = this.search(query, k, so); }
+      return hits;
+    };
+    if (auto) {
+      const first = this.search(query, Math.min(n, 64), so);
+      if (!first.length || (minScore !== null && first[0].score < minScore)) return [];
+      const line = first[0].score - band;
+      const hits = grow((x) => x >= line, n, first);
+      let m = 0;
+      while (m < hits.length && hits[m].score >= line) m++;
+      let rows = hits.slice(0, hits.length > m ? Math.min(m, gapCut(hits.slice(0, m + 1).map((h) => h.score))) : m);
+      if (minScore !== null) rows = rows.filter((h) => h.score >= minScore);
+      return limit === null ? rows : rows.slice(0, limit);
+    }
+    const cap = limit === null ? n : Math.min(n, limit);
+    return grow(near, cap).filter((h) => near(h.score)).slice(0, cap);
   }
 
   // the arguments of the addon's search for this question, or null when the answer is [] without asking
@@ -189,7 +256,7 @@ class KciVec {
     if (!inf.built) throw new Error('kci_vec: the index is not built (call build() after adding; insert() adds to a built index)');
     // as the Python client: an index without the floats (rerank: 0) ranks on its 1-byte rows and can miss
     // rows; said once an index, at its first search.
-    if (!inf.floats && !this.#warnedI8) {
+    if (!inf.floats && !inf.rows && !this.#warnedI8) {
       this.#warnedI8 = true;
       process.emitWarning('kci_vec: this index keeps no floats (rerank: 0): a search can miss rows the floats would rank in; give rerank above 0 at creation for the exact answer');
     }
@@ -205,7 +272,8 @@ class KciVec {
       return [this.#h, q, k, 1, 0, 0, th, f];
     }
     const ef = Math.max(k, ef0 !== null ? ef0 : (inf.ef > 0 ? inf.ef : 100));
-    let rn = rn0 !== null ? rn0 : (inf.floats ? this.#rerank : 0);
+    let rn = rn0 !== null ? rn0 : (inf.floats || inf.rows ? this.#rerank : 0);   // rows: the smaller rows of shrink() (or of a file the Python client halved)
+    if (inf.fixed && rn < 1) rn = k;             // a search-only index always scores its short list again
     if (rn0 === null && rn && inf.rerank > rn && ef >= inf.rerank) rn = inf.rerank;
     if (rn) rn = Math.max(rn, k);
     return [this.#h, q, k, 0, ef, rn, 0, f];
@@ -227,11 +295,29 @@ class KciVec {
   // after add() on a built index (before the next build), refused as search() is.
   delete(id) {
     const u = id1(id, 'delete'), inf = this.#info();
+    this.#changeable('delete');
     if (!inf.built && inf.count > 0) throw new Error('delete: the index is not built (call build() after adding; insert() adds to a built index); nothing was deleted');
     return lib.del(this.#h, u);
   }
   /** Build again over the ids that are left, giving the room of the deleted ones back. Returns the count. */
-  compact() { return lib.compact(this.#live()); }
+  compact() { this.#changeable('compact'); return lib.compact(this.#live()); }
+
+  /**
+   * Make the built index as small as it gets, for searching only. One way: afterwards add, insert, delete,
+   * compact and build throw, so save() the full index first if you may want to change it. save() then writes the small
+   * index. The scores are close, not exact. Needs the floats (rerank above 0) and at least 10 dimensions. Blocks until done.
+   * opts: lowBits 4 | 2 (2: a little smaller, a little less exact), threads (0 = all cores).
+   */
+  shrink(opts = {}) {
+    const low = opts.lowBits === undefined ? 4 : opts.lowBits;
+    if (low !== 2 && low !== 4) throw new RangeError('shrink: lowBits must be 2 or 4');
+    const th = opts.threads === undefined ? 0 : int1(opts.threads, 'threads', 0, 1024), inf = this.#info();
+    this.#changeable('shrink');
+    if (!inf.built) throw new Error('shrink: the index is not built (call build() first)');
+    if (!inf.floats) throw new Error('shrink: the index keeps no floats (give rerank above 0 at creation)');
+    if (inf.dim < 10) throw new RangeError('shrink: needs vectors of at least 10 dimensions');
+    if (lib.shrink(this.#live(), low, th) !== 0) throw new Error('shrink failed (partitioned lists in the index, or out of memory)');
+  }
 
   /** Write the index to a file. key (a string or bytes) encrypts it. */
   save(file, key) {
@@ -271,4 +357,5 @@ class KciVec {
   close() { if (this.#h) { lib.close(this.#h); this.#h = null; } }
 }
 
+Object.defineProperty(KciVec, 'withinHelp', { value: { bandOf, gapCut } });     // for text.js
 module.exports = { KciVec, Store: require('./store.js')(KciVec, lib, keyBytes), TextIndex: require('./text.js')(KciVec, lib, keyBytes), where: require('./where.js') };

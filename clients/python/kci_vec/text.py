@@ -44,9 +44,9 @@ import io, json, math, os, re, sys, threading, time, unicodedata, zlib
 from collections import namedtuple, Counter
 import numpy as np
 
-from . import KciVec, _k1, _filter_ids, _id1
+from . import KciVec, _k1, _filter_ids, _id1, _gap_cut, _band
 from .sparse import KciSparse, seal, unseal
-from .hybrid import mix, choose_weight, tokenize
+from .hybrid import mix, choose_weight, tokenize, _WORD
 from . import where as _wh
 
 class Hit(namedtuple("Hit", "id score text dense_rank sparse_rank span")):
@@ -129,23 +129,39 @@ class CharBM25:
     texts added. TextIndex(lang, sparse="bm25") uses it."""
     name = "char-bm25"
 
-    def __init__(self, dim=1 << 18, k1=1.5, b=0.75):
-        self.dim, self.k1, self.b = int(dim), float(k1), float(b)
+    def __init__(self, dim=1 << 18, k1=1.5, b=0.75, uni=True):
+        self.base, self.k1, self.b, self.uni = int(dim), float(k1), float(b), bool(uni)
+        self.dim = self.base * 2 if self.uni else self.base
         self.df = np.zeros(self.dim, dtype=np.uint32); self.n = 0; self.sum_len = 0
 
     def _slots(self, text):
-        return [zlib.crc32(tok.encode("utf-8")) % self.dim for tok in tokenize(text)]
+        return [zlib.crc32(tok.encode("utf-8")) % self.base for tok in tokenize(text)]
+
+    def _uni(self, ch):
+        return self.base + zlib.crc32(ch.encode("utf-8")) % self.base
+
+    def _query_slots(self, text):
+        if not self.uni: return self._slots(text)
+        out = []
+        for m in _WORD.finditer(unicodedata.normalize("NFKC", text)):
+            t = m.group(0)
+            if ord(t[0]) >= 0x3000 and len(t) == 1: out.append(self._uni(t))       # one character alone: its own slot
+            else: out.extend(self._slots(t))
+        return out
 
     def __call__(self, texts, is_query):
         rows = []
         for tx in texts:
-            sl = self._slots(tx)
+            sl = self._query_slots(tx) if is_query else self._slots(tx)
             if is_query:
                 u = sorted(set(sl)); n = max(self.n, 1)
                 rows.append((np.array(u, dtype=np.uint32),
                              np.array([math.log(1.0 + (n - float(self.df[s]) + 0.5) / (float(self.df[s]) + 0.5)) for s in u], dtype=np.float32)))
                 continue
-            c = Counter(sl); L = len(sl)
+            L = len(sl)
+            if self.uni:
+                sl = sl + [self._uni(ch) for m in _WORD.finditer(unicodedata.normalize("NFKC", tx)) if ord(m.group(0)[0]) >= 0x3000 for ch in m.group(0)]
+            c = Counter(sl)
             self.n += 1; self.sum_len += L
             u = sorted(c); avg = self.sum_len / self.n if self.n else 1.0
             for s in u: self.df[s] += 1
@@ -613,12 +629,15 @@ class TextIndex:
         """Make the indexes searchable. search() calls this by itself the first time; call it yourself to choose when
         the waiting happens (a second or two per 10,000 texts)."""
         if not self._ids: return
+        big = len(self._rows) >= 20000; t0 = time.time()
+        if big: self._say(f"building the index for {len(self._ids)} texts ({len(self._rows)} parts) ...")
         if self.vec is not None: self.vec.build()
         if self.sps is not None:
             self.sps.build()
             if self.sparse_blocks and len(self._ids) >= BLOCKS_FROM:
                 self.sps.build_blocks(); self.sps.build_neighbours(20); self._blocks = True
         self._built = True; self._added_since = 0
+        if big: self._say(f"  built in {time.time() - t0:.0f} s (call build() after adding to choose when this wait happens)")
 
     # ---- searching
     def _row_filter(self, filter):
@@ -638,6 +657,20 @@ class TextIndex:
                 if len(out) < depth: out.append((d, s))
         return out, part
 
+    def _deepen(self, fetch, first, total, depth):
+        """fetch(g) -> the best g parts. Asks again, 4 times deeper each time, until those parts cover depth different
+        texts or every part has been seen."""
+        g = max(int(first), 1); total = max(int(total), g)
+        while True:
+            lst = fetch(g)
+            if len(lst) < g or g >= total: return lst
+            seen = set()
+            for r, _ in lst:
+                t = self._rows.get(r)
+                if t is not None: seen.add(t[0])
+                if len(seen) >= depth: return lst
+            g = min(g * 4, total)
+
     def _lists(self, query, depth, filter=None):
         """the two result lists as texts: (dense list, sparse list, dense parts, sparse parts); None = side not used"""
         dl = sl = None; dp = sp = {}
@@ -650,14 +683,15 @@ class TextIndex:
             qv = np.ascontiguousarray(self._dense()([query], True), dtype=np.float32)[0]
             ex = getattr(self.vec, "_small_exact", None)
             ef = None if (ex is not None and ex()) else max(200, getd, self.vec.default_ef() if hasattr(self.vec, 'default_ef') else 0)
-            dl, dp = self._texts_of(self.vec.search(qv, k=getd, ef=ef, filter=filter), depth)
+            dl, dp = self._texts_of(self._deepen(lambda g: self.vec.search(qv, k=g, ef=None if ef is None else max(ef, g), filter=filter),
+                                                 getd, self._nside["d"], depth), depth)
         if self.mode != "dense" and self.sps is not None:
             ix, val = self._sparse()([query], True)[0]
             use_phrase = self.phrase and self.keep_text and bool(self.texts)
             if use_phrase: gets = max(gets, self.phrase_depth)
             if len(ix) == 0: sl = []
-            elif self._blocks and self.sparse_blocks: sl = self.sps.search_blocks(ix, val, k=gets, query_terms=8, heap_factor=1.15, neighbours=20, filter=filter)
-            else: sl = self.sps.search(ix, val, k=gets, filter=filter)
+            elif self._blocks and self.sparse_blocks: sl = self._deepen(lambda g: self.sps.search_blocks(ix, val, k=g, query_terms=8, heap_factor=1.15, neighbours=20, filter=filter), gets, self._nside["s"], depth)
+            else: sl = self._deepen(lambda g: self.sps.search(ix, val, k=g, filter=filter), gets, self._nside["s"], depth)
             if use_phrase and sl: sl = self._phrase_order(query, sl)
             sl, sp = self._texts_of(sl, depth)
         return dl, sl, dp, sp
@@ -765,6 +799,100 @@ class TextIndex:
         for h in hits: h.fields = self.fields.get(h.id, nothing)
         return hits
 
+    def search_within(self, query=None, score=None, filter=None, where=None, vector=None, limit=None, band=0.1, min_score=None):
+        """Every text whose best part is at least as near to the question as `score` (the meaning side's score: cosine
+        for the built-in models), best first, none missed; each text once, at its best part. No k to choose: len() of
+        the answer is how many texts are that alike ("how many past cases were like this one"). filter, where, vector:
+        as in search(). limit: at most this many texts (None = all). hit.score is the meaning side's score, also in a
+        hybrid index (the word side is not used here). Which score marks "alike" depends on the model and the texts:
+        look at the scores of a few pairs you know first, or let choose_line() do it. score must be given no line fits
+        every data."""
+        if self.mode == "sparse":
+            raise RuntimeError("search_within: needs the meaning side (mode='dense' or 'hybrid')")
+        if score is None:
+            raise ValueError("search_within: give the line as score= (or score=\"auto\"): which score means alike depends on "
+                             "the model and the texts. choose_line() finds one from a few pairs you label")
+        if min_score is not None:
+            min_score = float(min_score)
+            if not np.isfinite(min_score): raise ValueError("search_within: min_score must be a finite number")
+            if not isinstance(score, str): raise ValueError('search_within: min_score is for score="auto" (else give the line as score)')
+        auto = isinstance(score, str); band = _band(band)
+        if auto and score != "auto": raise ValueError('search_within: score is a number or "auto"')
+        if score is None or isinstance(score, bool): raise TypeError('search_within: score is a number or "auto"')
+        if query is None and vector is not None: query = ""
+        if not isinstance(query, str): raise TypeError("search_within: the question must be a string")
+        if limit is not None and int(limit) < 1: raise ValueError("search_within: limit must be 1 or more (None = all)")
+        filter = self._inner_filter(filter)
+        if where is not None and self._ids: filter = self._where(filter, where)
+        if not self._ids: return []
+        if not self._built: self.build()
+        if self.vec is None: return []
+        fn = self._qset(vector, "search_within")
+        try:
+            rf = self._row_filter(filter)
+            if rf is not None and not callable(rf) and len(rf) == 0: return []
+            qv = np.ascontiguousarray(self._dense()([query], True), dtype=np.float32)[0]
+            if auto:
+                th = self.vec.exact_threads or 0
+                n = int(self.vec.count)
+                parts = self.vec.search_exact(qv, k=min(n, 64), threads=th, filter=rf)
+                if not parts or (min_score is not None and parts[0][1] < min_score): return []
+                line = parts[0][1] - float(band)
+                parts = self.vec._grow(qv, lambda x: x >= line, rf, n, th, parts)
+                m = len(self._texts_of([p for p in parts if p[1] >= line], len(parts) + 1)[0])
+                if len(self._texts_of(parts, len(parts) + 1)[0]) <= m and len(parts) < n:   # the band's texts and one more
+                    parts = self._deepen(lambda g: self.vec.search_exact(qv, k=g, threads=th, filter=rf), len(parts) + 1, self._nside["d"], m + 1)
+            else:
+                parts = self.vec.search_within(qv, score, filter=rf)
+        finally:
+            if fn is not None: fn._t.q = None
+        lst, dp = self._texts_of(parts, len(parts) + 1)
+        if auto:
+            lst = lst[:min(m, _gap_cut([s for _, s in lst[:m + 1]]) if len(lst) > m else m)]
+            if min_score is not None: lst = [x for x in lst if x[1] >= min_score]
+        if limit is not None: lst = lst[:int(limit)]
+        hits = [self._hit(d, s, r + 1, None, dp, {}) for r, (d, s) in enumerate(lst)]
+        nothing = {}
+        out = []
+        for h in hits:
+            g = h._replace(id=self._name[h.id]) if self._name else h
+            g.fields = self.fields.get(h.id, nothing); out.append(g)
+        return out
+
+    def choose_line(self, alike, unlike):
+        """The score for search_within() that best parts your own examples. alike: pairs (question, id) whose text you
+        call alike to the question; unlike: pairs that are not. A question is a string (or, in an index of your own
+        vectors, the question's vector). Each pair is scored as search_within() would score that text (its best part,
+        the meaning side). Returns (line, right, total): the line half way between the scores it separates, and how
+        many of your pairs fall on the right side of it. Give ordinary examples, as they come, not only the hardest:
+        on Quora's duplicate questions, 2 alike and 2 unlike pairs from each of 5 - 20 questions taken at random gave
+        a line that found 0.92 of the alike texts (0.68 - 0.74 of what it returned right), about as good as
+        score="auto"; the hardest pair of each kind only gave a line so high that it found 0.20 - 0.64 of them."""
+        if self.mode == "sparse": raise RuntimeError("choose_line: needs the meaning side (mode='dense' or 'hybrid')")
+        alike, unlike = list(alike), list(unlike)
+        if not alike or not unlike: raise ValueError("choose_line: give at least one alike and one unlike pair")
+        if not self._built: self.build()
+        def one(q, tid):
+            d = self._num.get(tid) if self._name else (int(tid) if isinstance(tid, (int, np.integer)) else None)
+            rows = self._doc_rows.get(d) if d is not None else None
+            if not rows: raise KeyError(f"choose_line: no text {tid!r}")
+            if isinstance(q, str):
+                if isinstance(self._dense_fn, Vectors): raise ValueError("choose_line: this index holds vectors of your own: give the question's vector")
+                qv = np.ascontiguousarray(self._dense()([q], True), dtype=np.float32)[0]
+            else:
+                qv = np.ascontiguousarray(q, dtype=np.float32).reshape(-1)
+            return self.vec.search_exact(qv, k=1, filter=list(rows))[0][1]
+        a = sorted((one(q, t) for q, t in alike), reverse=True); u = sorted(one(q, t) for q, t in unlike)
+        cands = sorted(set(a + u))
+        best = None
+        for i, c in enumerate(cands):                         # a line just above each score, and below the lowest
+            line = (c + cands[i + 1]) / 2 if i + 1 < len(cands) else c + 1e-6
+            for ln in ((cands[0] - 1e-6) if i == 0 else None, line):
+                if ln is None: continue
+                right = sum(x >= ln for x in a) + sum(x < ln for x in u)
+                if best is None or right > best[1]: best = (float(ln), right)
+        return best[0], best[1], len(a) + len(u)
+
     def _search(self, query, k=5, depth=100, filter=None, rerank=None, depth_dense=50, depth_sparse=100, select=None, select_from=18):
         """search() without where= and hit.fields; ids and filter are the numbers inside."""
         if not isinstance(query, str): raise TypeError("search: the question must be a string")
@@ -865,10 +993,12 @@ class TextIndex:
         if self._name:
             raw = json.dumps({str(d): nm for d, nm in self._name.items()}, ensure_ascii=False).encode("utf-8")
             with open(np_ if kb is None else ncp, "wb") as f: f.write(raw if kb is None else seal(raw, kb))
-        meta = dict(format=5 if isinstance(self._dense_fn, Vectors) else 4 if self._name else 3, names=bool(self._name), fields=bool(self.fields), lang=self.lang, mode=self.mode, w_dense=self.w_dense, blocks=self._blocks, sparse_blocks=self.sparse_blocks, next=self._next,
+        # format 6: bm25 with a slot for each single character; an older version would look for the words in other slots
+        uni = bool(getattr(self._sparse_fn, "uni", False))
+        meta = dict(format=6 if uni else 5 if isinstance(self._dense_fn, Vectors) else 4 if self._name else 3, names=bool(self._name), fields=bool(self.fields), lang=self.lang, mode=self.mode, w_dense=self.w_dense, blocks=self._blocks, sparse_blocks=self.sparse_blocks, next=self._next,
                     ids=sorted(self._ids), texts=with_text, encrypted=kb is not None,
                     dense=getattr(self._dense_fn, "name", None) or self._preset.get("dense"),
-                    sparse=getattr(self._sparse_fn, "name", None) or self._preset.get("sparse"), sparse_dim=self._sparse_dim,
+                    sparse=getattr(self._sparse_fn, "name", None) or self._preset.get("sparse"), sparse_dim=self._sparse_dim, sparse_uni=uni,
                     chunk=self.chunk, dense_chunk=self.dense_chunk, overlap=self.overlap, row_next=self._row_next,
                     sparse_state=has_state, dedup=self.dedup, phrase=self.phrase, phrase_depth=self.phrase_depth,
                     phrase_stop=sorted(self.phrase_stop), phrase_common=self.phrase_common,
@@ -885,11 +1015,13 @@ class TextIndex:
             with open(os.path.join(path, "meta.json"), encoding="utf-8") as f: meta = json.load(f)
         except (OSError, ValueError) as e:
             raise RuntimeError(f"load: {path} is not a saved TextIndex ({e})") from e
-        if meta.get("format") not in (1, 2, 3, 4, 5): raise RuntimeError("load: made by a newer version")
+        if meta.get("format") not in (1, 2, 3, 4, 5, 6): raise RuntimeError("load: made by a newer version")
         kb = key.encode("utf-8") if isinstance(key, str) else key
         if meta.get("encrypted") and kb is None: raise RuntimeError("load: this index was saved with a key; pass key=")
         if not meta.get("encrypted"): kb = None
-        if sparse is None and meta.get("sparse") == CharBM25.name: sparse = CharBM25(dim=int(meta.get("sparse_dim") or (1 << 18)))
+        if sparse is None and meta.get("sparse") == CharBM25.name:
+            sd = int(meta.get("sparse_dim") or (1 << 18)); uni = bool(meta.get("sparse_uni", False))
+            sparse = CharBM25(dim=sd // 2 if uni else sd, uni=uni)
         if dense is None and meta.get("dense") == Vectors.name and meta["mode"] != "sparse": dense = Vectors()
         ix = cls(meta["lang"], mode=meta["mode"], dense=dense, sparse=sparse, sparse_dim=meta.get("sparse_dim"),
                  w_dense=meta["w_dense"], verbose=verbose, chunk=meta.get("chunk", 0), overlap=meta.get("overlap"),

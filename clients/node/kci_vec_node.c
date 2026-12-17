@@ -131,13 +131,14 @@ static napi_value kn_close(napi_env env, napi_callback_info info){
     kn_drop_s(h); if(h->v){ kci_vec_free(h->v); h->v=NULL; }
     return NULL;
 }
-/* info(h) -> [count, dim, metric, built, floats, by proof, default ef, default rerank, unreached] */
+/* info(h) -> [count, dim, metric, built, floats, by proof, default ef, default rerank, unreached, smaller rows for the exact pass, search-only] */
 static napi_value kn_info(napi_env env, napi_callback_info info){
     ARGS(1); Kn *h=kn_h(env,a[0]); if(!h) return NULL;
-    double x[9]={ kci_vec_count(h->v), kci_vec_dim(h->v), kci_vec_metric(h->v), kci_vec_is_built(h->v), kci_vec_has_floats(h->v),
-                  kci_vec_exact_by_proof(h->v), kci_vec_default_ef(h->v), kci_vec_default_rerank(h->v), kci_vec_unreached(h->v) };
-    napi_value r; napi_create_array_with_length(env,9,&r);
-    for(uint32_t i=0;i<9;i++) napi_set_element(env,r,i,kn_num(env,x[i]));
+    double x[11]={ kci_vec_count(h->v), kci_vec_dim(h->v), kci_vec_metric(h->v), kci_vec_is_built(h->v), kci_vec_has_floats(h->v),
+                  kci_vec_exact_by_proof(h->v), kci_vec_default_ef(h->v), kci_vec_default_rerank(h->v), kci_vec_unreached(h->v),
+                  kci_vec_has_halves(h->v), kci_vec_is_search_only(h->v) };
+    napi_value r; napi_create_array_with_length(env,11,&r);
+    for(uint32_t i=0;i<11;i++) napi_set_element(env,r,i,kn_num(env,x[i]));
     return r;
 }
 /* add(h, ids BigUint64Array, rows Float32Array, insert) -> rows taken; -(i+1): row i was refused (-(i+1) - 2e9: no floats) */
@@ -304,6 +305,11 @@ static napi_value kn_compact(napi_env env, napi_callback_info info){
     ARGS(1); Kn *h=kn_w(env,a[0]); if(!h) return NULL;
     kn_drop_s(h); return kn_num(env,kci_vec_compact(h->v));
 }
+static napi_value kn_shrink(napi_env env, napi_callback_info info){
+    ARGS(3); Kn *h=kn_w(env,a[0]); if(!h) return NULL;
+    int32_t low,th; if(!kn_i32(env,a[1],&low) || !kn_i32(env,a[2],&th)) return kn_throw(env,"kci_vec: bad arguments");
+    kn_drop_s(h); return kn_num(env,kci_vec_shrink(h->v,low,th));
+}
 /* save(h, path, key Uint8Array or null) -> 0 or not; load(path, key or null) -> handle */
 static int kn_key(napi_env env, napi_value x, const uint8_t **key, size_t *n){
     *key=NULL; *n=0; if(kn_null(env,x)) return 1;
@@ -368,7 +374,7 @@ NAPI_MODULE_INIT(){
 #endif
     static const struct { const char *name; napi_callback fn; } f[] = {
         {"create",kn_create},{"close",kn_close},{"info",kn_info},{"add",kn_add},{"build",kn_build},{"buildAsync",kn_build_async},
-        {"search",kn_search},{"searchAsync",kn_search_async},{"del",kn_del},{"compact",kn_compact},{"save",kn_save},{"load",kn_load},{"knn",kn_knn},
+        {"search",kn_search},{"searchAsync",kn_search_async},{"del",kn_del},{"compact",kn_compact},{"shrink",kn_shrink},{"save",kn_save},{"load",kn_load},{"knn",kn_knn},
         {"seal",kn_seal},{"unseal",kn_unseal} };
     for(size_t i=0;i<sizeof f/sizeof f[0];i++){
         napi_value fn; if(napi_create_function(env,f[i].name,NAPI_AUTO_LENGTH,f[i].fn,NULL,&fn)!=napi_ok) return NULL;

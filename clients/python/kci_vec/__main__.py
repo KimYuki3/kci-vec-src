@@ -298,13 +298,16 @@ def _shares(ix, question, hits):
     import math, zlib
     from .hybrid import tokenize
     n = max(bm.n, 1)
+    base = getattr(bm, "base", bm.dim); uni = getattr(bm, "uni", False)
+    def one(t): return uni and len(t) == 1 and ord(t) >= 0x3000
     def idf(t):
-        d = float(bm.df[zlib.crc32(t.encode("utf-8")) % bm.dim]); return math.log(1.0 + (n - d + 0.5) / (d + 0.5))
+        s = bm._uni(t) if one(t) else zlib.crc32(t.encode("utf-8")) % base
+        d = float(bm.df[s]); return math.log(1.0 + (n - d + 0.5) / (d + 0.5))
     q = {t: idf(t) for t in set(tokenize(question))}; tot = sum(q.values())
     if tot <= 0: return None
     out = []
     for h in hits:
-        dt = set(tokenize(h.text or "")); out.append(sum(w for t, w in q.items() if t in dt) / tot)
+        tx = h.text or ""; dt = set(tokenize(tx)); out.append(sum(w for t, w in q.items() if (t in tx if one(t) else t in dt)) / tot)
     return out
 
 

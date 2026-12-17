@@ -441,15 +441,29 @@ int     kci_vec_protect(KciVec *v);
 /* One way: the floats are wiped and freed. Returns 0, or -1 (not built, no resident floats, floats mapped from a
  * file, halves made already). */
 int     kci_vec_half_floats(KciVec *v);
+/* The retained floats as 1 byte a coordinate (and 4 bytes a row), in place of kci_vec_half_floats: half the memory
+ * of the halves, a quarter of the floats'. For the memory-first form: kci_vec_build, kci_vec_build_qg_res, this,
+ * kci_vec_search_only. Otherwise as kci_vec_half_floats: one way, for a built index; a save and an image keep the
+ * rows (a library older than this one refuses such a file, and attaches such an image without them). Returns 0, or
+ * -1 (as kci_vec_half_floats). */
+int     kci_vec_byte_floats(KciVec *v);
 /* Search-only: for a built index with a quantized graph (kci_vec_build_qg*) and an exact pass (the halves of
  * kci_vec_half_floats, or the retained floats), give up what a quantized-graph search does not read: the int8 rows
  * (dim bytes a row) and the plain graph's layer-0 links. One way. Afterwards only kci_vec_search_rerank and
  * kci_vec_search_filtered (with rerank_n > 0) work, over the quantized graph (a searcher set to the plain graph
- * gets -1); kci_vec_search, _search_r, _search_exact, insert, delete, save, image_save, protect and every build
- * return -1. Without short rows (no code_dims) the exact pass always covers the whole result set (rerank_n is
- * taken as ef). To get the rest back, build the index again from the vectors. Returns 0, or -1 (not built, no
- * quantized graph, no halves or floats, lists / learned lists / votes present, an attached image). */
+ * gets -1); kci_vec_search, _search_r, _search_exact, insert, delete, image_save, protect and every build return
+ * -1. Without short rows (no code_dims) the exact pass always covers the whole result set (rerank_n is taken as
+ * ef). To get the rest back, build the index again from the vectors. Returns 0, or -1 (not built, no quantized
+ * graph, no halves or floats, lists / learned lists / votes present, an attached image). */
 int     kci_vec_search_only(KciVec *v);
+/* The smallest index for searching, in one call after kci_vec_build: gives up what a search does not read, and keeps
+ * smaller rows for the exact pass. low: 4 (the default for 0), or 2 (a little smaller, a little less exact). Scores
+ * are close, not exact. One way; afterwards as kci_vec_search_only. kci_vec_save then writes the small index and
+ * kci_vec_load gives it back as it is; libraries up to 0.2.36 refuse the file. threads 0 = all. Returns 0, or -1 (not
+ * built, no floats kept, fewer than 9 dimensions, lists, an attached image, out of memory). */
+int     kci_vec_shrink(KciVec *v, int low, int threads);
+/* 1 after kci_vec_search_only / kci_vec_shrink, also when loaded from such a file: searches and save only. */
+int     kci_vec_is_search_only(const KciVec *v);
 
 /* How much of the index is plaintext in RAM, in bytes, by kind: out[0] vector codes (int8 rows, 4-bit / low-rank
  * list codes) out[1] floats kept in RAM (0 if mmap'd or absent; or the halves) out[2] derived from the vectors
@@ -491,8 +505,10 @@ int      kci_vec_is_built(const KciVec *v);
 /* 1 when the index holds the full float vectors (kci_vec_keep_float, and neither kci_vec_half_floats nor
  * kci_vec_search_only since): kci_vec_search_exact then ranks by the floats. 0 otherwise (it would rank by the int8 rows). */
 int      kci_vec_has_floats(const KciVec *v);
-/* 1 when the index holds the vectors as 16-bit halves (kci_vec_half_floats); kci_vec_search_exact then compares
- * every row on them, and no row is missed. */
+/* What the exact pass reads when the index holds no plain floats: 1 = 16-bit halves (kci_vec_half_floats;
+ * kci_vec_search_exact then compares every row on them, and no row is missed), 2 = 1 byte a coordinate
+ * (kci_vec_byte_floats), 3 = the rows of kci_vec_shrink; 0 = none of these. With 2 and 3 the scores are close, not
+ * exact. */
 int      kci_vec_has_halves(const KciVec *v);
 /* 1 when kci_vec_search_exact takes its faster way on this index (floats kept, the graph built over every row,
  * 4,096 rows or more); 0 when it scans the floats. The answer is the same either way. */

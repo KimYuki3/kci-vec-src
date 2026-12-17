@@ -2,6 +2,7 @@
 and search() with nothing given miss no row of the halves / floats. An index without floats (rerank=0) says
 that its exact answer is not. Run: python test_half_exact.py"""
 import sys, warnings
+import os, tempfile
 import numpy as np
 import kci_vec
 
@@ -34,6 +35,37 @@ for fn in ("search_exact", "search"):
         s, kth = truth(H, q); bad += not all_in(getattr(ix, fn)(q, K), s, kth, 1e-5)
     check("half_floats: %s finds the true 10 of the halves" % fn, bad == 0, "%d of %d questions with a miss" % (bad, len(Q)))
 ix.close()
+
+for so in (False, True):
+    ix = kci_vec.KciVec(dim=D, rerank=200); ix.add_many(np.arange(N, dtype=np.int64), X); ix.build(); ix.build_qg()
+    f0 = ix.plain_bytes()["floats"]; ix.byte_floats(); f1 = ix.plain_bytes()["floats"]
+    if so: ix.search_only()
+    bad = 0
+    for q in Q:
+        s, kth = truth(X.astype(np.float64), q); bad += not all_in(ix.search_exact(q, K), s, kth, 5e-3)
+        bad += len(ix.search(q, K, ef=100, rerank_n=100)) != K
+    check("byte_floats%s: the true 10 within 0.005" % (" + search_only" if so else ""), bad == 0 and f1 == N * (D + 4) and f1 < f0, "%d bad, %d -> %d bytes" % (bad, f0, f1))
+    ix.close()
+
+for metric in ("cosine", "l2", "ip"):
+    ix = kci_vec.KciVec(dim=D, rerank=200, metric=metric); ix.add_many(np.arange(N, dtype=np.int64), X); ix.build(); want = [ix.search_exact(q, K) for q in Q]
+    ix.shrink(); hit = [0, 0, 0]
+    for q, w in zip(Q, want):
+        for j, r in enumerate((ix.search_exact(q, K), ix.search(q, K), ix.search(q, K, ef=200, rerank_n=200, method="graph"))):
+            hit[j] += len({i for i, _ in r} & {i for i, _ in w})
+    even = ix.search(Q[0], K, ef=200, rerank_n=200, filter=lambda i: i % 2 == 0)
+    refused = 0
+    for f in (lambda: ix.insert(N + 1, X[0]), lambda: ix.build_lists(), lambda: ix.shrink(), lambda: ix.delete(1)):
+        try: f()
+        except Exception: refused += 1
+    p = os.path.join(tempfile.gettempdir(), "kv_shrink_%d.kv" % os.getpid())                 # saved as it is, loaded, the same answers
+    for key in (None, "pw"):
+        ix.save(p, key=key); z = kci_vec.KciVec.load(p, key=key, rerank=200)
+        check("shrink (%s), saved and loaded%s" % (metric, ", encrypted" if key else ""), all(z.search(q, K, ef=200, rerank_n=200) == ix.search(q, K, ef=200, rerank_n=200) and z.search(q, K) == ix.search(q, K) for q in Q), "%d bytes" % os.path.getsize(p))
+        z.close()
+    os.remove(p)
+    check("shrink (%s): the true 10" % metric, min(hit) >= 0.98 * K * len(Q) and len(even) == K and all(i % 2 == 0 for i, _ in even) and refused == 4, "%s of %d, %d of 4 refused" % (hit, K * len(Q), refused))
+    ix.close()
 
 # search-only (floats kept): search_exact answers, on the floats
 ix = kci_vec.KciVec(dim=D, rerank=200); ix.add_many(np.arange(N, dtype=np.int64), X); ix.build(); ix.build_qg(); ix.search_only()
