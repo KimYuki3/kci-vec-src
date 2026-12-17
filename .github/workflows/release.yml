@@ -15,7 +15,21 @@ on:
 permissions:
   contents: read
 jobs:
+  check:                       # before the builds: a publish runs only from the tag of the version it publishes
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: the tag and the version agree
+        if: ${{ inputs.publish }}
+        run: |
+          set -eo pipefail
+          V=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' clients/python/pyproject.toml | head -1)
+          if [ "$GITHUB_REF" != "refs/tags/v$V" ]; then
+            echo "publish runs only from the tag v$V, not from $GITHUB_REF"; exit 1
+          fi
+
   linux:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +90,7 @@ jobs:
           retention-days: 30
 
   windows:
+    needs: check
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -108,6 +123,7 @@ jobs:
           retention-days: 30
 
   macos:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -148,5 +164,28 @@ jobs:
           pattern: wheel-*
           path: dist
           merge-multiple: true
-      - run: ls -la dist && sha256sum dist/*.whl
+      - name: five wheels, all of this version
+        run: |
+          set -eo pipefail
+          ls -la dist && sha256sum dist/*.whl
+          test "$(ls dist | wc -l)" = 5
+          test "$(ls dist/kci_vec-"${GITHUB_REF_NAME#v}"-*.whl | wc -l)" = 5
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  verify:                      # PyPI shows provenance for every wheel just published
+    if: ${{ inputs.publish }}
+    needs: publish
+    runs-on: ubuntu-24.04
+    steps:
+      - name: provenance on PyPI
+        run: |
+          for i in $(seq 1 20); do
+            N=$(curl -fsS -H 'Accept: application/vnd.pypi.simple.v1+json' https://pypi.org/simple/kci-vec/ | python3 -c '
+          import json, sys
+          files = json.load(sys.stdin)["files"]
+          print(sum(1 for f in files if f["filename"].startswith(sys.argv[1]) and f.get("provenance")))' "kci_vec-${GITHUB_REF_NAME#v}-") || N=
+            echo "wheels with provenance: ${N:-none}"
+            if [ "$N" = 5 ]; then exit 0; fi
+            sleep 30
+          done
+          exit 1
