@@ -6,7 +6,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { TextIndex, Store } = require('./index.js');
+const { KciVec, TextIndex, Store } = require('./index.js');
 const { splitText } = require('./text.js');
 
 let nok = 0;
@@ -189,6 +189,14 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kci-vec-text-'));
     ok(`the guide for AI coding assistants: the Node.js recipes run as they stand, their asserts hold (${ran.join(' ')})`, ran.join() === 'F,G,H' && !failed.length, failed.join(' | '));
   } else console.log('     (AI_GUIDE.md is not beside this file: its recipes are not run)');
 
+  {   // forget, with a text in several parts
+    const ix = new TextIndex({ embed, lang: 'en', chunk: 60, overlap: 0 }), dir = path.join(tmp, 'forget');
+    await ix.add(['the red fox runs over the hill. '.repeat(8), 'a blue whale in the sea', 'green tea and cake'], { ids: ['long', 'whale', 'tea'] });
+    ix.delete('tea'); const n = ix.forget(['long', 'nobody']); ix.save(dir);
+    const v = KciVec.load(path.join(dir, 'dense.kvec'));
+    ok('forget: a text in parts and one deleted before are gone from the folder', n === 1 && ix.size === 1 && v.count === 1 && (await ix.search('a blue whale in the sea', 3)).map((h) => h.id).join() === 'whale'); v.close();
+    ok('forget: all, then filled again', ix.forget('whale') === 1 && ix.size === 0 && (await ix.add(['green tea'], { ids: ['t'] })).length === 1 && (await ix.search('green tea'))[0].id === 't');
+  }
   // ---- the options, and the model when its package is not here
   await throwsA('model and embed together', () => new TextIndex({ embed, model: 'x' }), /not both/);
   await throwsA('another word for lang', () => new TextIndex({ lang: 'fr' }), /lang/);

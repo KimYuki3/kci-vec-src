@@ -125,8 +125,8 @@ class CharBM25:
     model has never seen (drug names, abbreviations, part numbers), and for when no second model should run. A
     text becomes (slot, tf part of BM25); a question becomes (slot, idf), so their inner product is the BM25 score
     and the same KciSparse index (and its encryption) serves. The counts it keeps (how many texts hold each slot,
-    the mean length) are saved with the index. Deleting a text does not take its counts back; they follow the
-    texts added. TextIndex(lang, sparse="bm25") uses it."""
+    the mean length) are saved with the index. Deleting a text does not take its counts back (TextIndex.forget
+    does); they follow the texts added. TextIndex(lang, sparse="bm25") uses it."""
     name = "char-bm25"
 
     def __init__(self, dim=1 << 18, k1=1.5, b=0.75, uni=True):
@@ -168,6 +168,23 @@ class CharBM25:
             norm = self.k1 * (1.0 - self.b + self.b * (L / avg if avg > 0 else 1.0))
             rows.append((np.array(u, dtype=np.uint32), np.array([c[s] * (self.k1 + 1.0) / (c[s] + norm) for s in u], dtype=np.float32)))
         return rows
+
+    def _count(self, texts, by):
+        for tx in texts:
+            sl = self._slots(tx); self.n += by; self.sum_len += by * len(sl)
+            if self.uni:
+                sl = sl + [self._uni(ch) for m in _WORD.finditer(unicodedata.normalize("NFKC", tx)) if ord(m.group(0)[0]) >= 0x3000 for ch in m.group(0)]
+            u = np.array(sorted(set(sl)), dtype=np.int64)
+            if by > 0: self.df[u] += 1
+            else: self.df[u] -= 1
+
+    def uncount(self, texts):
+        """Take the counts of these texts back, as if they had not been read (TextIndex.forget)."""
+        self._count(texts, -1)
+
+    def recount(self, texts):
+        """Count again from these texts alone."""
+        self.df[:] = 0; self.n = 0; self.sum_len = 0; self._count(texts, 1)
 
     def state(self):
         buf = io.BytesIO(); nz = np.nonzero(self.df)[0].astype(np.uint32)
@@ -315,6 +332,7 @@ class TextIndex:
         if self.chunk < 0 or self.dense_chunk < 0 or (overlap is not None and int(overlap) < 0): raise ValueError("chunk, dense_chunk and overlap must be >= 0")
         self._side = {}; self._nside = {"d": 0, "s": 0}              # row -> "b" both sides, "d" dense only, "s" sparse only; rows per side
         self.vec = None; self.sps = None
+        self._forgot = np.zeros(0, dtype=np.uint64)              # rows forget() has taken out already (known since the index was made or loaded)
         self.texts = {}; self._ids = set(); self._next = 0
         self._name = {}; self._num = {}                          # number -> string id, string id -> number
         self.fields = {}; self._fcount = Counter()
@@ -625,13 +643,45 @@ class TextIndex:
         if nm is not None: self._num.pop(nm, None)
         return True
 
+    def forget(self, ids=()):
+        """Remove texts for good: one id or a list. Returns how many were there. delete() takes the text away and only
+        marks its vector and the weights of its words: they stay in memory and in the folder a later save() writes.
+        After forget() and save() the folder holds neither, and the word counts of sparse="bm25" are taken back too
+        (not with keep_text=False: there is no text to count). Everything deleted earlier goes with it, so forget()
+        without ids cleans up after delete(). The word side is built again, so hand many ids over at once."""
+        if isinstance(ids, (str, int, np.integer)): ids = [ids]
+        ids = list(dict.fromkeys(self._inner(i, "TextIndex forget") for i in ids))
+        ids = [i for i in ids if i in self._ids]
+        if not self._row_next: return 0
+        if not self._built and self._ids: self.build()
+        fn = self._sparse_fn if self.sps is not None and self.keep_text and hasattr(self._sparse_fn, "recount") else None
+        part = lambda r: self.texts[self._rows[r][0]][self._rows[r][1]:self._rows[r][2]]
+        gone = np.setdiff1d(np.arange(self._row_next, dtype=np.uint64), np.fromiter(self._rows, dtype=np.uint64, count=len(self._rows)))
+        gone = np.setdiff1d(gone, self._forgot)                 # rows deleted earlier and still marked in the two indexes
+        if fn is not None and not len(gone): fn.uncount([part(r) for i in ids for r in self._doc_rows.get(i, ()) if self._side.get(r, "b") != "d"])
+        rows = [r for i in ids for r in self._doc_rows.get(i, ())]
+        for i in ids: self._delete(i)
+        if fn is not None and len(gone): fn.recount([part(r) for r in self._rows if self._side.get(r, "b") != "d"])
+        rows = np.concatenate([gone, np.array(rows, dtype=np.uint64)])
+        self._forgot = np.union1d(self._forgot, rows)
+        if not self._rows:                                      # nothing is left: as a new index, ready for add()
+            for x in (self.vec, self.sps):
+                if x is not None: x.close()
+            self.vec = self.sps = None; self._built = self._blocks = False; self._added_since = 0
+            return len(ids)
+        if self.vec is not None and len(rows): self.vec.forget(rows)
+        if self.sps is not None and len(rows):
+            self.sps.build()
+            if self._blocks: self.sps.build_blocks(); self.sps.build_neighbours(20)
+        return len(ids)
+
     def build(self):
         """Make the indexes searchable. search() calls this by itself the first time; call it yourself to choose when
         the waiting happens (a second or two per 10,000 texts)."""
         if not self._ids: return
         big = len(self._rows) >= 20000; t0 = time.time()
         if big: self._say(f"building the index for {len(self._ids)} texts ({len(self._rows)} parts) ...")
-        if self.vec is not None: self.vec.build()
+        if self.vec is not None: self.vec.build(graph=self.dedup or not hasattr(self.vec.lib, "kci_vec_build_exact"))
         if self.sps is not None:
             self.sps.build()
             if self.sparse_blocks and len(self._ids) >= BLOCKS_FROM:

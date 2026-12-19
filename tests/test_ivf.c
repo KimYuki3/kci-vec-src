@@ -372,7 +372,7 @@ static void test_forget(int D, float soar, int lowrank) {
     kci_vec_keep_float(g, 1);
     for (int i = 0; i < 300; i++) { for (int d = 0; d < 16; d++) x[d] = frnd(); kci_vec_add(g, (uint64_t)i, x); }
     kci_vec_build(g, 0, NULL);
-    CHECK(kci_vec_forget(g, 3) == -2, "forget: graph index -> -2");
+    CHECK(kci_vec_forget(g, 3) == 1 && kci_vec_count(g) == 299, "forget: graph index");
     kci_vec_free(g);
     printf("forget D=%d soar=%.1f lowrank=%d: %s\n", D, soar, lowrank, g_fail != fail0 ? "FAIL" : "OK");
 }

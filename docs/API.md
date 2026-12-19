@@ -175,7 +175,8 @@ print(len(ix2), ix2.search("how many days of remote work?", k=1)[0].text)
 | `set_fields(id, fields)` | replace the fields of one text |
 | `ids()` | the ids of all texts |
 | `get(id)` | one text by its id: `(text, fields)` |
-| `delete(id)` | remove one; `True` if it was there |
+| `delete(id)` | remove one; `True` if it was there. Its vector and word weights stay, marked, in what `save` writes |
+| `forget(ids)` | remove one or a list for good: after the next `save` nothing of them is in the folder. Returns how many were there. Without ids it cleans up after earlier `delete` calls. Folders saved before still hold the texts |
 | `build()` | make the index searchable. `search` calls it by itself the first time; call it yourself only to choose when the waiting happens |
 | `search(query, k=5, filter=None, where=None, rerank=None, select=None, ...)` | as above. `filter`: the set of numbers that may be returned, or a function number -> bool. `where`: a condition on the fields |
 | `search_within(query, score, filter=None, where=None, limit=None, band=0.1, min_score=None)` | (0.2.37) every text at least as alike as `score`, best first, none missed. `score="auto"` chooses the line from the scores. See above |
@@ -343,7 +344,10 @@ The filter applies during the search, not after it, so even when few items pass,
 v.insert(5000, embeddings[0])   # add to a built index (needs rerank > 0)
 v.delete(5000)                  # no longer returned; True if it was there
 v.compact()                     # rebuild from the live vectors and free the space
+v.forget([7, 8])                # take these out for good; returns how many were there
 ```
+
+`delete` hides a vector; it stays in memory, and in files saved afterwards, until `compact`. After `forget` it is in neither. Give `forget` many ids in one call, call `build_qg()` again if you use it, and remember that files saved earlier still hold the vectors.
 
 To change a vector, `delete` then `insert`. For many additions, `add_many` and a rebuild are faster than repeated `insert`. After `add` / `add_many` on a built index, the next `search` or `delete` builds it again first (with a warning); `delete` of an id that is not there, or was deleted already, gives `False`.
 
@@ -494,7 +498,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # scores are inner products, la
 
 A `search` with nothing else given misses no row (since 0.2.23, at any size; up to 0.2.22 only while count × dim was at most 10,000,000). When the index is built and holds the float vectors, the answer is the exact top `k` (`ef`, `nprobe` and `rerank_n` are not used). With a `filter` it is the exact top `k` among the vectors whose numbers pass. This costs time, and the time grows with the number of vectors: on an 8-core laptop, 200,000 vectors of 1,024 dimensions took about 3 ms a query and 3,000,000 took about 34 ms, where the graph took 0.5 and 4.6 ms and missed a few of the true nearest. To choose speed instead: `method="graph"` / `"lists"` gives the index's own search; `v.exact_cells = 0` gives it always; `v.exact_cells = 10_000_000` is the behaviour of 0.2.22. On an index of more than 40,000,000 numbers (count × dim) all cores are used for the exact answer (`v.exact_threads` sets the number), and the index's own search answers when you pass `ef`, `nprobe` or `rerank_n`, or after `choose_method()`; building lists or a quantized graph alone does not change the answer (since 0.2.27; before, `build_lists()` then `search()` went through the lists on such an index and could miss rows) (since 0.2.24 a `filter` that is a function is answered exactly too; it is called only for the vectors that cannot be ruled out). An index made with `half_floats()` is answered the same way on its 16-bit copies. An index without the floats (`rerank=0`) compares the query with every stored one-byte row while count × dim is at most 10,000,000, and goes through the graph above that; neither is exact (`search_exact` warns once). On a cosine index a query of all zeros is refused (`ValueError`): it has no direction.
 
-On vectors such as sentence embeddings, `build` prepares extra data that makes the exact answer faster (`m` + 8 bytes a vector more memory, `m` = dim / 4); it measures first whether the data suits it and makes nothing when it does not. `save` writes that data into the file, and `load` makes it for a file that has none (this can add seconds to the load; `load(..., exact_short=0)` skips it). `v.auto_exact_short = 0` before `build` turns it off; `exact_short()` makes it by hand.
+On vectors such as sentence embeddings, `build` prepares extra data that makes the exact answer faster (`m` + 8 bytes a vector more memory, `m` up to 3/8 of dim); it measures first how much helps this data, and makes nothing when it would not help or the index is small. `save` writes that data into the file, and `load` makes it for a file that has none (this can add seconds to the load; `load(..., exact_short=0)` skips it). `v.auto_exact_short = 0` before `build` turns it off; `exact_short()` makes it by hand.
 
 The index's own search measures the width it needs (since 0.2.19; `build` does this on an index above 40,000,000 numbers). At the end of `build`, a sample of the stored vectors is used as questions and compared with brute force; the narrowest of `ef` 200 / 400 / 800 / 1600 / 3200 that finds 98 % of the true 10 nearest becomes the default of `search` (the widest when none does), together with the number of candidates scored exactly when 200 are not enough. So a `search` with nothing given is wider, and slower, on data that needs it, and unchanged on data that does not. `save` / `load` keep the result. `build` warns when even the widest setting stays below 97 %, and when rows are left that the graph search cannot reach. The sample is made of stored vectors: when your questions are of another kind (text questions over image vectors, most inner-product data), pass some of them to `calibrate(queries=...)`. An `ef` or `rerank_n` you give is used as given. `v.auto_ef = False` before `build` turns the measurement off.
 | `metric` | `"cosine"`, `"l2"`, `"ip"` (inner product) |
@@ -514,7 +518,7 @@ The index's own search measures the width it needs (since 0.2.19; `build` does t
 
 | Function | |
 |---|---|
-| `build(threads=0, fast=False)` | build the graph. 0 = all cores. Returns the seconds taken. It drops the lists, so if you want both, build **the graph first**. `fast=True`: a build that favours build time |
+| `build(threads=0, fast=False, graph=True)` | build the graph. 0 = all cores. Returns the seconds taken. It drops the lists, so if you want both, build **the graph first**. `fast=True`: a build that favours build time. `graph=False`: no graph, only what the exact answer needs: the build takes a fraction of the time, and `search` with nothing else given returns the same. `insert`, `delete`, `forget`, `compact`, `save` and `load` work as usual; what uses the graph (`method='graph'`, `build_qg`, `calibrate`, `save_image`) is refused until a plain `build()`. Versions before this one refuse a file saved from such an index |
 | `build_qg(dims_per_code=1, threads=0, code_dims=0, gate_dims=0, residual=False)` | build the quantized graph (after `build` or `load`). `dims_per_code`: 1 = fine, 2 = half the size. Returns the bytes it takes. The last three are for a smaller index on high-dimensional data (below) |
 | `build_lists(nlist=0, soar=0.0, threads=0, nprobe=None, ...)` | build the partitioned lists. `nlist` 0 = automatic. `soar` 1.5 puts every vector in a second partition too. `nprobe` is the default for searches; given here, `search()` then uses the lists. With nothing else given, `search()` gives the exact answer (every row compared, no row missed; slower on large tables); pass `nprobe` here or to `search()`, or call `choose_method()`, to search through the lists (faster, can miss rows). The remaining arguments: 0 = automatic |
 
@@ -553,7 +557,7 @@ Which values suit depends on the data. Decide while measuring recall.
 | `search_exact(query, k=10, threads=0, filter=None)` | the exact answer: no row is missed. For checking recall, or when a miss is not acceptable. `RuntimeError` when the index cannot give it |
 | `score_exact(query, vectors)` | (0.2.25) the scores `search_exact` would give these vectors if they were in the index: a vector stored in the index gets exactly the score `search_exact` returns for it. For merging vectors kept elsewhere with an answer. Needs the floats |
 | `knn_graph(k=10, exact=None, ef=None, threads=0)` | (0.2.26) the `k` nearest ids of every id in the index. Returns the arrays `(ids, neighbours, scores)`. For the rows of a matrix: `kci_vec.neighbors.knn_graph(X, k=15)` |
-| `exact_short(m=0, threads=0)` | make the extra data for the exact answer by hand (see above). Returns a number between 0 and 1: about 0.8 and up the data suits it. `exact_short(-1)` drops it; `exact_short_m` tells whether an index has it (0 = no) |
+| `exact_short(m=0, threads=0)` | make the extra data for the exact answer by hand (see above). Returns a number between 0 and 1: about 0.8 and up the data suits it. `m` 0 = dim / 4. `exact_short(-1)` drops it; `exact_short_m` tells the `m` an index has (0 = none) |
 
 ### Changing, saving and the rest
 
@@ -562,6 +566,7 @@ Which values suit depends on the data. Decide while measuring recall.
 | `insert(id, vec)` | add to a built index. `RuntimeError` without `rerank` |
 | `delete(id)` | `True` if that number was there; `False` for one that is not there or was deleted already |
 | `compact()` | rebuild from the live vectors. Returns how many |
+| `forget(ids)` | take one id or a list out of the memory and of every later file, without a rebuild. Returns how many were there |
 | `save(path, key=None)` / `KciVec.load(path, key=None, rerank=100)` | see section 2 |
 | `save_image(path)` / `KciVec.attach(path, rerank=100)` | see section 2 |
 | `shrink()`, `half_floats()`, `byte_floats()`, `search_only()`, `float_mmap(path)` | see "Using less memory" in section 2 |
@@ -678,7 +683,7 @@ Return values:
 | Group | Functions |
 |---|---|
 | Create, add | `kci_vec_new`, `kci_vec_new_l2`, `kci_vec_new_ip`, `kci_vec_free`, `kci_vec_reserve`, `kci_vec_add`, `kci_vec_add_i8`, `kci_vec_keep_float`, `kci_vec_set_params`, `kci_vec_set_dedup`, `kci_vec_set_ip_centre` |
-| Graph | `kci_vec_build`, `kci_vec_build_fast`, `kci_vec_search` (for the occasional search), `kci_vec_searcher_new` / `_free`, `kci_vec_search_r`, `kci_vec_search_rerank`, `kci_vec_search_filtered`, `kci_vec_searcher_set_eps`, `kci_vec_searcher_set_unique` |
+| Graph | `kci_vec_build`, `kci_vec_build_fast`, `kci_vec_build_exact` (no graph: for `kci_vec_search_exact` only), `kci_vec_search` (for the occasional search), `kci_vec_searcher_new` / `_free`, `kci_vec_search_r`, `kci_vec_search_rerank`, `kci_vec_search_filtered`, `kci_vec_searcher_set_eps`, `kci_vec_searcher_set_unique` |
 | Quantized graph | `kci_vec_build_qg`, `kci_vec_build_qg_ex`, `kci_vec_build_qg_gate`, `kci_vec_build_qg_res`, `kci_vec_qg_bytes`, `kci_vec_searcher_set_qg`, `kci_vec_searcher_set_qg_exact`, `kci_vec_searcher_set_qg_slack`, `kci_vec_searcher_set_qg_stop`, `kci_vec_searcher_set_rerank_band` |
 | Partitioned lists | `kci_vec_build_ivf`, `kci_vec_build_ivf_ex`, `kci_vec_build_ivf_p` (every setting), `kci_vec_set_ivf_codes`, `kci_vec_set_ivf_training`, `kci_vec_search_ivf`, `kci_vec_search_ivf_filtered`, `kci_vec_searcher_set_probe_gap`, `kci_vec_searcher_set_rerank_int8` |
 | Exact answers | `kci_vec_search_exact`, `kci_vec_search_exact_filtered`, `kci_vec_score_exact` (0.2.25), `kci_vec_filter_id_bits`, `kci_vec_set_exact` / `kci_vec_get_exact` (on: `kci_vec_search`, `_search_r`, `_search_rerank`, `_search_filtered`, and since 0.2.24 `_search_ivf`, `_search_ivf_filtered`, `_search_learned`, `_search_voted` and `_search_voted_short` return the exact answer; off, the default: the index's own search), `kci_vec_exact_by_proof`, `kci_vec_exact_short`, `kci_vec_exact_short_if`, `kci_vec_exact_short_m` |

@@ -2,6 +2,9 @@
  * kci_sparse.c — sparse-vector index (inner product) + rank fusion with a dense index.
  * See kci_sparse.h for the API. No dependencies, does not include kci_vec (kci_crypt.h is shared with it).
  */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
+#pragma GCC optimize ("no-ipa-bit-cp")
+#endif
 #include "kci_sparse.h"
 #include <stdlib.h>
 #include <string.h>

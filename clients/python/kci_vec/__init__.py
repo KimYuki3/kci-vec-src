@@ -148,6 +148,8 @@ def _bind(lib):
         s.kci_vec_search_exact_filtered.argtypes = [C.c_void_p, c_f32p, C.c_int, C.c_int, _FILTER, C.c_void_p, c_u64p, c_f32p]
     s.kci_vec_insert.restype = C.c_int64;          s.kci_vec_insert.argtypes = [C.c_void_p, C.c_uint64, c_f32p]
     s.kci_vec_delete.restype = C.c_int;            s.kci_vec_delete.argtypes = [C.c_void_p, C.c_uint64]
+    if hasattr(s, "kci_vec_forget_many"):
+        s.kci_vec_forget_many.restype = C.c_int;   s.kci_vec_forget_many.argtypes = [C.c_void_p, C.POINTER(C.c_uint64), C.c_size_t]
     s.kci_vec_compact.restype = C.c_uint32;        s.kci_vec_compact.argtypes = [C.c_void_p]
     s.kci_vec_float_mmap.restype = C.c_int;        s.kci_vec_float_mmap.argtypes = [C.c_void_p, C.c_char_p]
     s.kci_vec_save.restype = C.c_int;              s.kci_vec_save.argtypes = [C.c_void_p, C.c_char_p, C.c_void_p, C.c_int]
@@ -222,6 +224,15 @@ def _bind(lib):
     if hasattr(s, "kci_vec_exact_short_if"):
         s.kci_vec_exact_short_if.restype = C.c_int
         s.kci_vec_exact_short_if.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_float, C.POINTER(C.c_float)]
+    if hasattr(s, "kci_vec_add_many"):
+        s.kci_vec_add_many.restype = C.c_int64
+        s.kci_vec_add_many.argtypes = [C.c_void_p, C.POINTER(C.c_uint64), c_f32p, C.c_size_t, C.c_int, C.c_void_p]
+    if hasattr(s, "kci_vec_build_exact"):
+        s.kci_vec_build_exact.restype = C.c_int
+        s.kci_vec_build_exact.argtypes = [C.c_void_p, C.c_int, C.POINTER(C.c_double)]
+    if hasattr(s, "kci_vec_exact_short_auto"):
+        s.kci_vec_exact_short_auto.restype = C.c_int
+        s.kci_vec_exact_short_auto.argtypes = [C.c_void_p, C.c_int, C.POINTER(C.c_float)]
     if hasattr(s, "kci_vec_exact_short_m"):
         s.kci_vec_exact_short_m.restype = C.c_int;  s.kci_vec_exact_short_m.argtypes = [C.c_void_p]
     if hasattr(s, "kci_vec_knn_graph"):
@@ -397,6 +408,10 @@ class _IdBits(C.Structure):
     _fields_ = [("bits", C.c_void_p), ("nbits", C.c_uint64)]
 
 
+class _IdList(C.Structure):
+    _fields_ = [("ids", C.c_void_p), ("n", C.c_uint64)]
+
+
 _BITS_MAX = 1 << 27
 
 
@@ -483,7 +498,7 @@ class KciVec:
         self.exact_cells = None        # search(): the exact answer at any size; a number: only while count x dim <= it; 0 = never
         self.exact_threads = 0         # threads of that answer: 0 = one up to 40 M numbers, all cores above
         self.exact_cells_floats = 10_000_000
-        self.auto_exact_short = 0.8    # build() / load() make the data of exact_short() where it helps; 0 = never
+        self.auto_exact_short = True   # build() / load() make the data of exact_short() where it helps; False = never
         self.exact_short_share = None  # what the last build() / load() / exact_short() measured (see exact_short)
         self.calibrated_recall = None  # what the last calibrate() measured
         self.auto_ef = True            # build() measures the search width this data needs (see calibrate)
@@ -502,7 +517,7 @@ class KciVec:
                 return
             warnings.warn(f"kci_vec: {what} built the index first (it was not built, or add() changed it after build()); "
                           "call build() after adding, or insert() into a built index", RuntimeWarning, stacklevel=4)
-            self.build()
+            self.build(graph=self.__dict__.get("_graph", True))
 
     def _qvec(self, query):
         """The query as float32 for C, after three checks."""
@@ -549,20 +564,47 @@ class KciVec:
         ok = np.isfinite(mat).all(axis=1)
         if not ok.all():
             raise ValueError(f"add_many: row {int(np.argmin(ok))} has a NaN or an infinity ({int((~ok).sum())} such rows); nothing was added")
+        if hasattr(self.lib, "kci_vec_add_many"):
+            no = np.zeros(n, dtype=np.uint8); uid = np.ascontiguousarray(uid, dtype=np.uint64)
+            got = self.lib.kci_vec_add_many(self._v, uid.ctypes.data_as(C.POINTER(C.c_uint64)), mat.ctypes.data_as(c_f32p), n, 0, no.ctypes.data_as(C.c_void_p)) if n else 0
+            bad = np.flatnonzero(no).tolist() if got >= 0 else list(range(n))      # < 0: refused as a whole (read-only, no memory)
+        else:
+            bad = self._add_rows(uid, mat, n, d)
+        if bad:
+            raise ValueError(f"add_many: {len(bad)} rows were not added (first: row {bad[0]}, id {int(uid[bad[0]])})"
+                             + ("; l2: longer than max_norm?" if self.metric == "l2" else "") + "; the others were added")
+
+    def _add_rows(self, uid, mat, n, d):
         self.reserve(n + 1)
         base = mat.ctypes.data_as(C.c_void_p).value
         bad = []
         for i, vid in enumerate(uid.tolist()):
             if self.lib.kci_vec_add(self._v, vid, C.cast(base + i * d * 4, c_f32p)) < 0:
                 bad.append(i)
-        if bad:
-            raise ValueError(f"add_many: {len(bad)} rows were not added (first: row {bad[0]}, id {int(uid[bad[0]])})"
-                             + ("; l2: longer than max_norm?" if self.metric == "l2" else "") + "; the others were added")
+        return bad
 
-    def build(self, threads=0, fast=False):
-        """Build the int8 HNSW graph."""
+    def build(self, threads=0, fast=False, graph=True):
+        """Build the int8 HNSW graph. Returns the build seconds. graph=False: no graph, only what the exact answer needs.
+        search() with nothing else given answers exactly with or without a graph, so it returns the same; the build
+        takes a fraction of the time and the index a little less memory. What needs the graph is
+        then refused: method='graph', build_qg(), judge(), calibrate(), save_image(); ef / rerank_n are not used.
+        build() later makes the graph."""
         self._live("build")
         secs = C.c_double(0.0)
+        self.__dict__["_graph"] = bool(graph)
+        if not graph:
+            if fast:
+                raise ValueError("build: fast=True is a way to make the graph, graph=False makes none")
+            if not hasattr(self.lib, "kci_vec_build_exact"):
+                raise RuntimeError("this libkci_vec has no kci_vec_build_exact (built before 2026-12-18); rebuild it, or use build()")
+            if self.lib.kci_vec_build_exact(self._v, int(threads), C.byref(secs)) != 0:
+                raise RuntimeError("build(graph=False): needs vectors, the floats kept (rerank > 0) and dedup off")
+            self.qg = False; self._lists = False
+            self._searcher(reset=True)
+            self.exact_short_share = None
+            if self.auto_exact_short and self.dim >= 32 and self.lib.kci_vec_exact_by_proof(self._v) == 1:
+                self._auto_short(int(threads))
+            return secs.value
         if fast and not hasattr(self.lib, "kci_vec_build_fast"):
             raise RuntimeError("this libkci_vec has no kci_vec_build_fast (built before 2026-11-20); rebuild it, or use build()")
         rc = (self.lib.kci_vec_build_fast if fast else self.lib.kci_vec_build)(self._v, threads, C.byref(secs))
@@ -592,9 +634,7 @@ class KciVec:
         self.exact_short_share = None
         if (rc == 0 and self.auto_exact_short and hasattr(self.lib, "kci_vec_exact_short_if") and self.dim >= 32
                 and self._small_exact() and self.lib.kci_vec_exact_by_proof(self._v) == 1):
-            share = C.c_float(0.0)
-            if self.lib.kci_vec_exact_short_if(self._v, 0, int(threads), float(self.auto_exact_short), C.byref(share)) >= 0:
-                self.exact_short_share = float(share.value)
+            self._auto_short(int(threads))
         return secs.value
 
     def calibrate(self, k=10, target=0.98, samples=128, threads=0, queries=None):
@@ -661,7 +701,7 @@ class KciVec:
         you have them, or a target a little above what you need. Not saved: call it again after load(). build() and
         calibrate() set the width again."""
         import time
-        if (not self.rerank or self.lib.kci_vec_is_built(self._v) == 0
+        if (not self.rerank or self.lib.kci_vec_is_built(self._v) in (0, 2)
                 or (hasattr(self.lib, "kci_vec_has_floats") and self.lib.kci_vec_has_floats(self._v) != 1)):
             raise RuntimeError("choose_method: needs a built graph with the floats kept (rerank > 0)")
         k1 = int(k) + 1
@@ -950,6 +990,14 @@ class KciVec:
             return None, None, None, None
         if not callable(filt):
             filt = _filter_ids(filt)
+        if not callable(filt) and filt.size and hasattr(self.lib, "kci_vec_filter_id_list"):
+            top = int(filt.max())
+            if top >= _BITS_MAX or top > 64 * filt.size:
+                a = np.ascontiguousarray(filt)
+                if a.size > 1 and not (a[1:] > a[:-1]).all():
+                    a = np.unique(a)
+                st = _IdList(a.ctypes.data, a.size)
+                return C.cast(self.lib.kci_vec_filter_id_list, _FILTER), C.cast(C.pointer(st), C.c_void_p), int(a.size), (a, st)
         if not callable(filt) and hasattr(self.lib, "kci_vec_filter_id_bits"):
             b = _id_bits(filt)
             if b is not None:
@@ -992,6 +1040,10 @@ class KciVec:
         On a cosine index a query of all zeros is refused: it has no direction."""
         k = _k1(k, "search")
         self._build_if_needed()
+        if self._no_graph():
+            if method != "auto":
+                raise RuntimeError(f"search(method={method!r}): this index was built without a graph (build(graph=False)); call build()")
+            return self.search_exact(query, k=k, threads=self.exact_threads or (0 if self._cells() > _EXACT_SMALL else 1), filter=filter)
         if method == "auto" and self._small_exact() and (filter is None or hasattr(self.lib, "kci_vec_search_exact_filtered")):
             big = self._cells() > _EXACT_SMALL
             own = big and (ef is not None or nprobe is not None or rerank_n is not None or getattr(self, "_prefer", None) is not None)
@@ -1023,6 +1075,9 @@ class KciVec:
         _, q = self._qvec(query)
         n = self._query(q, k, 0 if jd else ef, nprobe, int(rn or 0), cb, method, ctx)
         return [(int(self._ob[i]), float(self._os[i])) for i in range(max(n, 0))]
+
+    def _no_graph(self):
+        return not self._lists and self.lib.kci_vec_is_built(self._v) == 2
 
     def _small_exact(self):
         """True when search() should answer exactly: built, full floats in the index, and count x dim within
@@ -1101,7 +1156,7 @@ class KciVec:
         n = int(self.lib.kci_vec_count(self._v))
         floats = hasattr(self.lib, "kci_vec_has_floats") and self.lib.kci_vec_has_floats(self._v) == 1
         if exact is None:
-            exact = floats and n * n * self.dim <= _KNN_EXACT
+            exact = floats and (self._no_graph() or n * n * self.dim <= _KNN_EXACT)
         elif exact and not floats:
             raise ValueError("knn_graph: exact=True needs the floats (rerank > 0 at creation)")
         own = np.empty(max(n, 1), dtype=np.uint64); nb = np.empty((max(n, 1), k), dtype=np.uint64)
@@ -1237,14 +1292,23 @@ class KciVec:
             raise RuntimeError("search_voted failed")
         return [(int(self._ob[i]), float(self._os[i])) for i in range(n)]
 
+    def _auto_short(self, threads):
+        share = C.c_float(0.0); a = self.auto_exact_short
+        if a is True and hasattr(self.lib, "kci_vec_exact_short_auto"):
+            r = self.lib.kci_vec_exact_short_auto(self._v, threads, C.byref(share))
+        else:
+            r = self.lib.kci_vec_exact_short_if(self._v, 0, threads, 0.8 if a is True else float(a), C.byref(share))
+        if r >= 0:
+            self.exact_short_share = float(share.value)
+
     def exact_short(self, m=0, threads=0):
         """Extra data that makes the exact answer (search_exact, and search() where it answers exactly) faster on
         vectors such as sentence embeddings. The answer does not change. m: its size in bytes a vector (0 = dim / 4);
         memory m + 8 bytes a vector. Returns a number between 0 and 1 that tells how well the data suits it: about 0.8
-        and up it helps, well below it does not (call exact_short(-1) to drop the data). Dropped by insert / delete
-        (call again). build() makes it by itself when that number is auto_exact_short (0.8) or more; save() writes it
-        into the file and load() brings it back, or makes it for a file that has none (exact_short_m tells: 0 =
-        none)."""
+        and up it helps, well below it does not (call exact_short(-1) to drop the data). Kept by insert, delete,
+        forget and compact. build() makes it by itself where it helps (auto_exact_short; a number in its place is the
+        line for the number above, with m = dim / 4); save() writes it into the file and load() brings it back, or
+        makes it for a file that has none (exact_short_m tells: 0 = none)."""
         if not hasattr(self.lib, "kci_vec_exact_short"):
             raise RuntimeError("this libkci_vec has no kci_vec_exact_short (older than 0.2.23); rebuild it")
         share = C.c_float(0.0)
@@ -1400,6 +1464,34 @@ class KciVec:
         if hasattr(self.lib, "kci_vec_is_search_only") and self.lib.kci_vec_is_search_only(self._v):
             raise RuntimeError("delete: the index is search-only (shrink() / search_only()); change the full index instead")
         return self.lib.kci_vec_delete(self._v, i) == 0
+
+    def forget(self, ids):
+        """Take these ids out for good: one id or a list. Returns how many were there. delete() keeps the vector, marked,
+        in memory and in every file saved afterwards until compact(); after forget() it is in neither. What stays is
+        their share in numbers that describe all rows together (the int8 scale, the mean, the codebooks of
+        build_lists(), the directions of exact_short())."""
+        self._live("forget")
+        a = [ids] if isinstance(ids, (int, np.integer)) else ids if isinstance(ids, np.ndarray) else list(ids)
+        a = np.ascontiguousarray(_ids_u64(a, len(a), "forget"))
+        if not hasattr(self.lib, "kci_vec_forget_many"):
+            raise RuntimeError("this libkci_vec has no kci_vec_forget_many (built before 2026-12-18); rebuild it")
+        if hasattr(self.lib, "kci_vec_is_search_only") and self.lib.kci_vec_is_search_only(self._v):
+            raise RuntimeError("forget: the index is search-only (shrink() / search_only()); change the full index instead")
+        if len(a) == 0:
+            return 0
+        self._build_if_needed("forget()")
+        r = self.lib.kci_vec_forget_many(self._v, a.ctypes.data_as(C.POINTER(C.c_uint64)), len(a))
+        self._searcher(reset=True)
+        if r == -2:
+            raise RuntimeError("forget: this index cannot drop single vectors (float_mmap(), or lists without the floats); "
+                               "build it again without them")
+        if r < 0:
+            raise MemoryError("forget failed")
+        if r:
+            self._dirty = True
+            self.qg = False
+        return r
+
     def compact(self):
         self._live("compact")
         n = self.lib.kci_vec_compact(self._v); self.qg = False; self._searcher(reset=True); return n
@@ -1417,11 +1509,11 @@ class KciVec:
         return True
 
     @classmethod
-    def load(cls, path, key=None, rerank=100, exact_short=0.8):
+    def load(cls, path, key=None, rerank=100, exact_short=True):
         """Wrong key, damaged or altered file -> RuntimeError. rerank: the default shortlist for search (the file does
-        not carry it). exact_short: a file without the data of exact_short() gets it here when it helps (the number
-        exact_short() returns is this much or more), as build() does; this can add seconds to the load, and save()
-        afterwards writes it into the file. 0: leave the index as the file has it."""
+        not carry it). exact_short: a file without the data of exact_short() gets it here when it helps, as build()
+        does; this can add seconds to the load, and save() afterwards writes it into the file. False or 0: leave the
+        index as the file has it."""
         lib = _lib()
         key = _key_bytes(key)
         if key and _file_encrypted(path) is False:
@@ -1439,12 +1531,12 @@ class KciVec:
             lib.kci_vec_searcher_free(s)
         except Exception:
             v._lists = False
+        if not v._lists and v.lib.kci_vec_is_built(h) == 2:
+            v.__dict__["_graph"] = False            # built again after add() as it was saved
         v.auto_exact_short = exact_short
         if (exact_short and hasattr(lib, "kci_vec_exact_short_if") and v.exact_short_m == 0 and v.dim >= 32
                 and v._small_exact() and lib.kci_vec_exact_by_proof(h) == 1):
-            share = C.c_float(0.0)
-            if lib.kci_vec_exact_short_if(h, 0, 0, float(exact_short), C.byref(share)) >= 0:
-                v.exact_short_share = float(share.value)
+            v._auto_short(0)
         return v
 
     def save_image(self, path):

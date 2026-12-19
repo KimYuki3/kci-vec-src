@@ -241,6 +241,14 @@ for (const metric of ['cosine', 'l2', 'ip']) {
     const r = require('child_process').spawnSync(process.execPath, [require('path').join(__dirname, 'example.js')], { encoding: 'utf8' });
     ok('example.js runs', r.status === 0 && /nearest 2: Dune/.test(r.stdout) && /crime only: Gone Girl/.test(r.stdout) && /opened again: Dune/.test(r.stdout) && /wrong key: refused/.test(r.stdout), r.stderr.slice(0, 200));
   }
+  {   // forget: a live id, a deleted one, one that is not there; nothing of it in the file
+    const v = new KciVec(8), X = []; for (let i = 0; i < 300; i++) X.push(Float32Array.from({ length: 8 }, (_, d) => Math.sin(i * 1.7 + d * d * 0.9 + i * d * 0.31)));
+    X.forEach((x, i) => v.add(i + 5e9, x)); v.build();
+    const f = path.join(require('os').tmpdir(), 'kv_forget_' + process.pid + '.kvec'), id = Buffer.alloc(8); id.writeBigUInt64LE(BigInt(7 + 5e9)); v.delete(7 + 5e9); v.save(f);
+    const had = fs.readFileSync(f).includes(id);
+    ok('forget', v.forget([7 + 5e9, 8 + 5e9, 3]) === 2 && v.count === 298 && v.forget(8 + 5e9) === 0 && v.forget([]) === 0 && v.search(X[9], 1)[0].id === 9 + 5e9 && v.search(X[299], 1)[0].id === 299 + 5e9);
+    v.save(f); ok('forget: gone from the file (a delete alone stays in it)', had && !fs.readFileSync(f).includes(id)); v.close(); fs.unlinkSync(f);
+  }
   {   // delete() after add() on a built index: refused, as search()
     const d = 8, v = new KciVec(d), X = data(300, d);
     for (let i = 0; i < 200; i++) v.add(i, X.subarray(i * d, i * d + d));
@@ -301,6 +309,22 @@ for (const metric of ['cosine', 'l2', 'ip']) {
     ok(`${metric}: saved and loaded, the same answers (${fs.statSync(a).size} -> ${fs.statSync(b).size} bytes)`, same && as.every((r, j) => JSON.stringify(r) === JSON.stringify(v.search(Q(j), K, { method: 'graph', ef: 200, rerankN: 200 }))));
     ok(`${metric}: and a smaller file`, fs.statSync(b).size < fs.statSync(a).size * 0.85);
     for (const [nm, fn] of [['insert', () => w.insert(90000, Q(0))], ['delete', () => w.delete(1)], ['add', () => w.add(90000, Q(0))], ['build', () => w.build()], ['compact', () => w.compact()], ['shrink', () => w.shrink()]]) throws(`${metric}: ${nm} after shrink is refused`, fn, /search-only/);
+    v.close(); w.close(); fs.rmSync(dir, { recursive: true, force: true });
+  }
+  for (const metric of ['cosine', 'l2', 'ip']) {
+    // build({ graph: false }): no graph, the same exact answers, also after changes, a save and a load
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kci-vec-node-')), a = path.join(dir, 'a.kv');
+    const v = new KciVec(DIM, { metric }); v.addMany(ids, X.subarray(0, N * DIM));
+    if (metric === 'l2') await v.buildAsync({ graph: false }); else v.build({ graph: false });
+    const right = (u, o) => { let s = true; for (let j = 0; j < 40; j++) s = s && share(u.search(Q(j), K, o).map((e) => e.id), brute(X, N, DIM, Q(j), K, metric)) === 1; return s; };
+    ok(`${metric}: graph: false: the true ${K}, with an ef given too`, right(v) && right(v, { ef: 10 }) && v.isBuilt);
+    throws(`${metric}: graph: false: method 'graph' is refused`, () => v.search(Q(0), K, { method: 'graph' }), /without a graph/);
+    v.save(a, 'k'); const w = KciVec.load(a, 'k');
+    w.insert(90000, Q(0)); w.delete(90000);
+    ok(`${metric}: graph: false: saved, loaded, one in and out again: the same`, right(w));
+    v.build();
+    ok(`${metric}: graph: false: build() later makes the graph`, right(v) && v.search(Q(0), K, { method: 'graph' }).length === K);
+    throws(`${metric}: graph: 1 is refused`, () => v.build({ graph: 1 }), /true or false/);
     v.close(); w.close(); fs.rmSync(dir, { recursive: true, force: true });
   }
   assert.ok(nok > 0);

@@ -108,7 +108,7 @@ class KciVec {
     this.#h = lib.create(dim, M, efc, METRICS.indexOf(metric), mx, this.#rerank > 0, !!opts.dedup);
   }
 
-  #info() { const x = lib.info(this.#live()); return { count: x[0], dim: x[1], metric: x[2], built: x[3] !== 0, floats: x[4] === 1, proof: x[5] === 1, ef: x[6], rerank: x[7], unreached: x[8], rows: x[9] > 0, fixed: x[10] !== 0 }; }
+  #info() { const x = lib.info(this.#live()); return { count: x[0], dim: x[1], metric: x[2], built: x[3] !== 0, flat: x[3] === 2, floats: x[4] === 1, proof: x[5] === 1, ef: x[6], rerank: x[7], unreached: x[8], rows: x[9] > 0, fixed: x[10] !== 0 }; }
   // after shrink(), or an index loaded from such a file: said in words, before anything is tried
   #changeable(what) { if (this.#info().fixed) throw new Error(`${what}: the index is search-only (shrink()); change the full index instead`); }
   #live() { if (!this.#h) throw new Error('kci_vec: the index is closed'); return this.#h; }
@@ -156,20 +156,32 @@ class KciVec {
                     + (i ? `; the ${i} rows before it were added` : ''));
   }
 
+  #flat(opts) {
+    if (opts.graph === undefined || opts.graph === true) return 0;
+    if (opts.graph !== false) throw new TypeError(`build: graph must be true or false, not ${opts.graph}`);
+    const inf = this.#info();
+    if (inf.count && !inf.floats) throw new Error('build: graph: false needs the floats (rerank above 0 at creation)');
+    return 1;
+  }
   #built(r) {
     if (r[3] > 0) process.emitWarning(`kci_vec: ${r[3]} rows cannot be reached by the graph search after this build (the exact search still finds them)`);
     if (r[1] > 0 && r[2] < 0.97) process.emitWarning(`kci_vec: at the widest search tried (ef ${r[1]}) the index finds ${(100 * r[2]).toFixed(1)} % of the true 10 nearest of its own vectors; a graph search will miss some. A larger M at creation, or ef / rerankN at search, raise it.`);
     return r[0];
   }
-  /** Build the graph. Returns the seconds it took. Blocks until done: see buildAsync. threads: 0 = all cores. */
+  /**
+   * Build the index. Returns the seconds it took. Blocks until done: see buildAsync. threads: 0 = all cores.
+   * graph: false: no graph, only what the exact answer needs. search() with nothing else given returns the
+   * same either way; the build takes a fraction of the time. method 'graph' is then refused and ef is not used. Needs
+   * the floats (rerank above 0). build() later makes the graph.
+   */
   build(opts = {}) {
     this.#changeable('build');
-    return this.#built(lib.build(this.#live(), opts.threads === undefined ? 0 : int1(opts.threads, 'threads', 0, 1024), this.#rerank));
+    return this.#built(lib.build(this.#live(), opts.threads === undefined ? 0 : int1(opts.threads, 'threads', 0, 1024), this.#rerank, this.#flat(opts)));
   }
   /** As build(), on a worker thread: a Promise of the seconds. Until it settles every other call on this index throws. */
   async buildAsync(opts = {}) {
     this.#changeable('buildAsync');
-    return this.#built(await lib.buildAsync(this.#live(), opts.threads === undefined ? 0 : int1(opts.threads, 'threads', 0, 1024), this.#rerank));
+    return this.#built(await lib.buildAsync(this.#live(), opts.threads === undefined ? 0 : int1(opts.threads, 'threads', 0, 1024), this.#rerank, this.#flat(opts)));
   }
 
   /**
@@ -262,8 +274,9 @@ class KciVec {
     }
     const cells = inf.count * inf.dim, big = cells > EXACT_ONE_THREAD;
     const small = inf.floats ? (cells <= EXACT_FLOATS || inf.proof) : cells <= EXACT_FLOATS;
-    let exact = method === 'exact';
-    if (method === 'auto') {
+    if (inf.flat && method === 'graph') throw new Error("search: this index was built without a graph ({ graph: false }); call build()");
+    let exact = method === 'exact' || inf.flat;
+    if (method === 'auto' && !exact) {
       if (small && !(big && (ef0 !== null || rn0 !== null))) exact = true;
       else if (f && inf.floats && f.length * inf.dim <= EXACT_FLOATS) exact = true;      // few ids pass: compare with each of them
     }
@@ -298,6 +311,22 @@ class KciVec {
     this.#changeable('delete');
     if (!inf.built && inf.count > 0) throw new Error('delete: the index is not built (call build() after adding; insert() adds to a built index); nothing was deleted');
     return lib.del(this.#h, u);
+  }
+  /**
+   * Take ids out for good: one id or a list. Returns how many were there. delete() keeps the vector, marked,
+   * in memory and in every file saved afterwards until compact(); after forget() it is in neither. Ids deleted before can
+   * be given too. Hand many over at once. Files saved before still hold the vectors.
+   */
+  forget(ids) {
+    this.#changeable('forget');
+    const u = typeof ids === 'number' || typeof ids === 'bigint' ? new BigUint64Array([id1(ids, 'forget')])
+      : BigUint64Array.from(ids, (x) => id1(x, 'forget'));
+    const inf = this.#info();
+    if (!inf.built && inf.count > 0) throw new Error('forget: the index is not built (call build() after adding); nothing was removed');
+    if (u.length === 0 || inf.count === 0) return 0;
+    const r = lib.forget(this.#live(), u);
+    if (r < 0) throw new Error(r === -2 ? 'forget: this index cannot drop single vectors; build it again without them' : 'forget failed');
+    return r;
   }
   /** Build again over the ids that are left, giving the room of the deleted ones back. Returns the count. */
   compact() { this.#changeable('compact'); return lib.compact(this.#live()); }
@@ -345,7 +374,7 @@ class KciVec {
     const ef = opts.ef === undefined ? 0 : int1(opts.ef, 'ef', 1, 32767);
     if (inf.count && !inf.built) throw new Error('kci_vec: the index is not built (call build() after adding)');
     let exact = opts.exact;
-    if (exact === undefined || exact === null) exact = inf.floats && inf.count * inf.count * inf.dim <= KNN_EXACT;
+    if (exact === undefined || exact === null) exact = inf.floats && (inf.flat || inf.count * inf.count * inf.dim <= KNN_EXACT);
     else if (exact && !inf.floats) throw new Error('knnGraph: exact needs the floats (rerank above 0 at creation)');
     const r = lib.knn(this.#h, k, exact ? -1 : ef, opts.threads === undefined ? 0 : int1(opts.threads, 'threads', 0, 1024));
     if (r[3] < 0) throw new Error('knnGraph: this index cannot answer (no graph, or out of memory)');

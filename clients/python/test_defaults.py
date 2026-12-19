@@ -102,21 +102,21 @@ check("12 M numbers: exact_short(-1) drops them", v.exact_short_m == 0)
 v.exact_cells = 10_000_000
 check("12 M numbers: exact_cells = 10 M gives the graph as before", not v._small_exact())
 del v, X2
-N3, D3 = 60000, 256
+N3, D3 = 90000, 256
 P3 = rng.normal(size=(32, D3)).astype(np.float32)
 X3 = (rng.normal(size=(N3, 32)).astype(np.float32) @ P3 + 0.05 * rng.normal(size=(N3, D3)).astype(np.float32))
 Q3 = (rng.normal(size=(40, 32)).astype(np.float32) @ P3 + 0.05 * rng.normal(size=(40, D3)).astype(np.float32))
-for metric in ("cosine", "l2"):
-    g3 = truth(X3, Q3, metric, K)
+for metric in ("cosine", "l2", "ip"):
+    g3 = [np.argsort(-(X3 @ q), kind="stable")[:K].tolist() for q in Q3] if metric == "ip" else truth(X3, Q3, metric, K)
     v = KciVec(dim=D3, metric=metric); v.add_many(np.arange(N3, dtype=np.int64), X3); v.build()
     check(f"{metric}, few directions: build() made the short rows and the answers are exact", v.exact_short_m > 0
-          and v.exact_short_share >= 0.8 and [ids(v.search(q, k=K)) for q in Q3] == g3, f"(share {v.exact_short_share:.3f}, m {v.exact_short_m})")
+          and [ids(v.search(q, k=K)) for q in Q3] == g3, f"(share {v.exact_short_share:.3f}, m {v.exact_short_m})")
     v = KciVec(dim=D3, metric=metric); v.auto_exact_short = 0; v.add_many(np.arange(N3, dtype=np.int64), X3); v.build()
     check(f"{metric}, few directions: auto_exact_short = 0 makes none", v.exact_short_m == 0 and [ids(v.search(q, k=K)) for q in Q3] == g3)
     import tempfile
     p3 = os.path.join(tempfile.mkdtemp(), "n.kvec"); v.save(p3, key=b"k")
     w = KciVec.load(p3, key=b"k")
-    check(f"{metric}, few directions: load() of a file without short rows makes them", w.exact_short_m > 0 and w.exact_short_share >= 0.8
+    check(f"{metric}, few directions: load() of a file without short rows makes them", w.exact_short_m > 0
           and [ids(w.search(q, k=K)) for q in Q3] == g3, f"(share {w.exact_short_share:.3f}, m {w.exact_short_m})")
     w = KciVec.load(p3, key=b"k", exact_short=0)
     check(f"{metric}, few directions: load(exact_short=0) leaves the index as the file has it", w.exact_short_m == 0

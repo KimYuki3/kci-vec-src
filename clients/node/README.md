@@ -35,11 +35,12 @@ const w = KciVec.load('my.kvec', 'a pass phrase');
 |---|---|
 | `new KciVec(dim, { metric, M, efc, rerank, maxNorm, dedup, bigint })` | `metric`: `'cosine'` (default), `'l2'`, `'ip'`. `rerank: 0` keeps no floats (less memory; answers can miss rows). `bigint: true` answers ids as BigInt |
 | `add(id, vec)`, `addMany(ids, rows)` | before `build()`. A vector is a `Float32Array` or an array of numbers; `rows` an array of vectors or one `Float32Array` |
-| `build({ threads })`, `buildAsync({ threads })` | `build` blocks until done; `buildAsync` returns a Promise and leaves the event loop free |
+| `build({ threads, graph })`, `buildAsync({ threads, graph })` | `build` blocks until done; `buildAsync` returns a Promise and leaves the event loop free. `graph: false`: a much shorter build for an index that only gives exact answers (what `search` does when you give nothing else) |
 | `search(query, k, { filter, ef, rerankN, method, threads })` | `[{ id, score }]`, best first. `filter`: the ids that may be answered (array, typed array, Set) |
 | `searchAsync(query, k, { ... })` | the same as a Promise, on a worker thread; several may run at once |
 | `where.ids(fieldsById, condition)` | the ids whose fields pass a condition, to give as `filter` (below) |
 | `insert(id, vec)`, `delete(id)`, `compact()` | change a built index. `delete` returns false when the id is not there (or already deleted); after `add()` on a built index it throws until `build()`, as `search` does |
+| `forget(ids)` | take one id or a list out for good. After `delete` alone the vector stays, marked, in memory and in files saved later; after `forget` it is in neither. `Store` and `TextIndex` have it too. Files saved earlier still hold the vectors |
 | `shrink({ lowBits, threads })` | after `build()`: the smallest form, for searching only. One way: afterwards nothing can be added, deleted or rebuilt, so save the full index first if you may need it. `save` then writes the small index. Scores are close, not exact |
 | `save(file, key)`, `KciVec.load(file, key, { rerank, bigint })` | `key`: a string or bytes; without it the file is not encrypted |
 | `knnGraph(k, { exact, ef, threads })` | the k nearest other ids of every id, as typed arrays |
@@ -65,7 +66,7 @@ const again = Store.load('my_store', 'a passphrase');
 |---|---|
 | `add(records, { replace })` | an id that is already there is refused unless `replace: true`. A call that throws has added nothing |
 | `search(vector, k, { where, filter })` | best first. `where`: a condition on the fields (below); `filter`: the ids that may be answered |
-| `get(id)`, `has(id)`, `delete(id)`, `ids()`, `size`, `dim`, `metric` | |
+| `get(id)`, `has(id)`, `delete(id)`, `forget(ids)`, `ids()`, `size`, `dim`, `metric` | |
 | `save(dir, key)`, `Store.load(dir, key)` | the folder is the one the Python client writes for `TextIndex(mode="dense", dense="vectors")` with string ids: either opens the other's |
 
 With `Store` the vectors are yours. `TextIndex` (next) makes them from the texts.
@@ -108,7 +109,7 @@ const ix = new TextIndex({ embed: async (texts, isQuery) => vectorsFromYourModel
 | `await search(question, k, { where, filter })` | best first; a text is answered once, by its best part. `where`: a condition on the fields (below); `filter`: the ids that may be answered |
 | `await searchWithin(question, score, { where, filter, limit, minScore })` | every text at least as alike as `score`, best first, none missed: as many as there are (how many past cases were like this one). `score: 'auto'` puts the line where the scores drop the most; with `minScore` it can answer `[]` (nothing alike) |
 | `await chooseLine(alike, unlike)` | the `score` for `searchWithin` that best parts your examples, pairs `[question, id]`: `{ line, right, total }` |
-| `get(id)`, `has(id)`, `delete(id)`, `ids()`, `size`, `model`, `lang` | |
+| `get(id)`, `has(id)`, `delete(id)`, `forget(ids)`, `ids()`, `size`, `model`, `lang` | |
 | `save(dir, key)`, `TextIndex.load(dir, key, { embed })` | the folder is the one the Python client writes for `TextIndex("en", mode="dense")` with string ids: with the default model either opens the other's. An index made with your own function needs it again at `load` |
 
 Searching by words and the two together (hybrid) are in the Python client only.

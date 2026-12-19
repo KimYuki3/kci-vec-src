@@ -4,6 +4,9 @@
  * Dimension-agnostic, multithreaded int8 HNSW with optional AES-256-encrypted,
  * authenticated snapshots. De-globalized so multiple indexes coexist in one process.
  */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
+#pragma GCC optimize ("no-ipa-bit-cp")
+#endif
 #define _GNU_SOURCE   /* expose clock_gettime/CLOCK_MONOTONIC under -std=c11 on glibc (Linux) */
 #include "kci_vec.h"
 #include <stdlib.h>
@@ -134,6 +137,9 @@ struct KciVec {
     uint32_t *l0;
     uint32_t **lu;
     uint32_t  ep; int maxlevel; uint32_t gN;
+    uint32_t  flatn;
+#define KV_FLAT(v) ((v)->flatn && (v)->flatn==(v)->count)
+#define KV_ROWS_OK(v) (KV_FLAT(v) || ((v)->built && (v)->gN==(v)->count))   /* every row has its code: the exact search by proof */
     uint32_t  gcap;     /* allocated graph capacity (>= gN); grows on incremental insert */
     int built;
     uint8_t  *lock;
@@ -168,6 +174,7 @@ static void kv_ivf_free(struct KvIvf *f);
 static void kv_ivf_scr_free(void *z);
 static int kv_ivf_add(KciVec *v, uint32_t i);
 static int kv_ensure_dead(KciVec *v);
+static void kv_par(size_t n, int threads, void (*fn)(void*,size_t,size_t), void *ctx);
 static void kv_dead_dups(KciVec *v);
 struct KvQg;
 static void kv_qg_free(struct KvQg *g);
@@ -1017,6 +1024,7 @@ static inline double kv_level_u(uint32_t i){
     return ((double)(z>>11)+1.0)/9007199254740994.0;
 }
 static void kv_sure_drop(KciVec *v);
+static void kv_sure_add(KciVec *v, uint32_t i);
 static void graph_free(KciVec *v){
     kv_sure_drop(v);
     kv_vh_free(v);
@@ -1032,7 +1040,7 @@ static void graph_free(KciVec *v){
     kv_wipe(v->lock, v->gcap); free(v->lock); v->lock=NULL;
     kv_wipe(v->dead, v->gcap); free(v->dead); v->dead=NULL; v->ndead=0;
     free(v->hkey); v->hkey=NULL; free(v->hval); v->hval=NULL; v->hbits=0;
-    v->built=0; v->gN=0; v->gcap=0;
+    v->built=0; v->gN=0; v->gcap=0; v->flatn=0;
 }
 
 KciVec *kci_vec_new(int dim, int M, int efc){
@@ -1309,8 +1317,12 @@ static int kv_l2_fin(KciVec *v){ (void)v; return 0; }
 #endif
 
 /* store a unit-normalized copy of `src` at row `i` of v->vf (training buffer) */
+static void store_float_norm_(KciVec *v, uint32_t i, const float *src);
 static void store_float_norm(KciVec *v, uint32_t i, const float *src){
     if(v->sure || v->sures) kv_sure_drop(v);
+    store_float_norm_(v, i, src);
+}
+static void store_float_norm_(KciVec *v, uint32_t i, const float *src){      /* the exact search's tables are the caller's matter */
     float *r = v->vf + (size_t)i*v->dim;
     if(v->l2){
         if(v->l2fin) kv_l2_row(v, src, r);
@@ -1327,7 +1339,7 @@ int64_t kci_vec_add_i8(KciVec *v, uint64_t id, const int8_t *vec){
     kv_sure_drop(v);
     for(int d=0;d<v->dim;d++) dst[d]=(float)vec[d]/127.0f;
     v->vid[v->count] = id;
-    if(v->built) graph_free(v);
+    if(v->built || v->flatn) graph_free(v);
     return ++v->count;
 }
 
@@ -1338,7 +1350,7 @@ static int kv_finite_vec(const KciVec *v, const float *x){
     return t==0.0f;
 }
 static int kv_rows_live_only(KciVec *v){
-    const int tw = v->tw && v->tw->ntw > 0, dd = v->built && v->dead && v->ndead > 0;
+    const int tw = v->tw && v->tw->ntw > 0, dd = (v->built || KV_FLAT(v)) && v->dead && v->ndead > 0;
     if((!tw && !dd) || !v->vf || v->vf_mmap || v->ffn) return 0;
     uint64_t rows=0;
     for(uint32_t i=0;i<v->count;i++) if(!(dd && v->dead[i])){
@@ -1396,8 +1408,35 @@ int64_t kci_vec_add(KciVec *v, uint64_t id, const float *vec){
     if(kci_vec_reserve(v, v->count+1) != 0) return -1;
     store_float_norm(v, v->count, vec);   /* unit-norm float → training buffer */
     v->vid[v->count] = id;
-    if(v->built) graph_free(v);
+    if(v->built || v->flatn) graph_free(v);
     return ++v->count;
+}
+
+typedef struct { KciVec *v; const float *x; uint8_t *bad; const uint32_t *pos; uint32_t base; size_t d; int store; } KvAddM;
+static void kv_addm_run(void *a, size_t lo, size_t hi){ KvAddM *j=a;
+    for(size_t i=lo;i<hi;i++){ const float *x=j->x+i*j->d;
+        if(!j->store) j->bad[i] = !kv_finite_vec(j->v, x) || !kv_l2_fits(j->v, x);
+        else if(!j->bad[i]) store_float_norm_(j->v, j->base+j->pos[i], x); } }
+int64_t kci_vec_add_many(KciVec *v, const uint64_t *ids, const float *rows, size_t n, int threads, uint8_t *refused){
+    if(!v || KV_RO(v) || (n && (!ids || !rows)) || n>((size_t)1<<30) || v->count+n>((size_t)1<<30)) return -1;
+    if(n==0) return 0;
+    uint8_t *bad=malloc(n); uint32_t *pos=malloc(n*sizeof(uint32_t)); int64_t rc=-1; uint32_t m=0;
+    if(!bad || !pos) goto out;
+    const int T = n<1024 ? 1 : threads;
+    KvAddM j={ v, rows, bad, pos, 0, (size_t)(v->l2 ? v->udim : v->dim), 0 };
+    kv_par(n, T, kv_addm_run, &j);
+    for(size_t i=0;i<n;i++) if(!bad[i]) pos[i]=m++;
+    if(m){
+        if(kv_rows_live_only(v)!=0 || kci_vec_reserve(v, v->count+m)!=0 || !v->vf || v->vf_mmap) goto out;
+        if(v->sure || v->sures) kv_sure_drop(v);
+        j.base=v->count; j.store=1; kv_par(n, T, kv_addm_run, &j);
+        for(size_t i=0;i<n;i++) if(!bad[i]) v->vid[j.base+pos[i]]=ids[i];
+        if(v->built || v->flatn) graph_free(v);
+        v->count+=m; }
+    if(refused) memcpy(refused, bad, n);
+    rc=m;
+out:
+    free(bad); free(pos); return rc;
 }
 
 /* global scalar-quantization training: a single scale gs = 127/max|x| over all
@@ -1655,6 +1694,25 @@ static int kv_build(KciVec *v, int threads, double *out_secs, int fast){
     return 0;
 }
 int kci_vec_build(KciVec *v, int threads, double *out_secs){ return kv_build(v, threads, out_secs, 0); }
+static void kv_enc_rows(void *a, size_t lo, size_t hi){ KciVec *v=a; for(size_t i=lo;i<hi;i++) sq_encode_row(v, v->vf+i*(size_t)v->dim, v->vq+i*(size_t)v->dim); }
+int kci_vec_build_exact(KciVec *v, int threads, double *out_secs){
+    if(!v || v->count==0 || !v->vf || !v->keepf || v->vf_mmap || v->dedup || v->tw || v->ffn || KV_RO(v)) return -1;
+    struct timespec t0,t1; clock_gettime(CLOCK_MONOTONIC,&t0);
+    if(kv_rows_live_only(v)!=0 || kv_keep_last_ids(v)!=0 || kv_l2_fin(v)!=0) return -1;
+    graph_free(v); kv_ivf_free(v->ivf); v->ivf=NULL;
+    free(v->ipl); v->ipl=NULL; v->nipl=v->capipl=0;
+    if(sq_train(v)!=0) return -1;
+    kv_par(v->count, threads, kv_enc_rows, v);
+    if(kv_ensure_dead(v)!=0) return -1;
+    memset(v->dead, 0, v->gcap); v->ndead=0;
+    uint32_t bits=1; while((1u<<bits) < v->count*2u) bits++;
+    if(h_rebuild(v, bits)!=0) return -1;
+    kv_dead_dups(v);
+    v->unreached=0; v->flatn=v->count;
+    clock_gettime(CLOCK_MONOTONIC,&t1);
+    if(out_secs) *out_secs=(t1.tv_sec-t0.tv_sec)+(t1.tv_nsec-t0.tv_nsec)/1e9;
+    return 0;
+}
 int kci_vec_build_fast(KciVec *v, int threads, double *out_secs){ return kv_build(v, threads, out_secs, 1); }
 
 /* ── public: search ─────────────────────────────────────────────────────── */
@@ -2607,6 +2665,21 @@ static void kv_block_clear(const struct KvIvf *f, uint8_t *blk, uint32_t j){
         ((int32_t*)(blk+(size_t)f->lr*32))[j]=0;
     }
 }
+static void kv_list_squeeze(const struct KvIvf *f, KvList *L){
+    if(f->lr) return;
+    uint8_t cd[f->M+1]; uint32_t n=L->n, i=0;
+    for(;;){
+        while(n>0 && L->ids[n-1]==UINT32_MAX){ n--; kv_block_clear(f, L->codes+(size_t)(n/32)*f->bb, n%32); }
+        while(i<n && L->ids[i]!=UINT32_MAX) i++;
+        if(i>=n) break;
+        n--;                                         /* i < n: entry n has a row (above), entry i has none */
+        uint8_t *from=L->codes+(size_t)(n/32)*f->bb; const uint32_t j=n%32;
+        for(int m=0;m<f->M;m++){ uint8_t by=from[(size_t)m*16+(j&15)]; cd[m] = j<16 ? (uint8_t)(by&15) : (uint8_t)(by>>4); }
+        kv_block_put(f, L->codes+(size_t)(i/32)*f->bb, i%32, cd, NULL); L->ids[i]=L->ids[n];
+        kv_block_clear(f, from, j); L->ids[n]=UINT32_MAX;
+    }
+    L->n=n; kv_wipe(cd, sizeof cd);
+}
 /* append row `row` with codes cd (or coefficients co) to list L */
 static int kv_list_push(KvList *L, struct KvIvf *f, uint32_t row, const uint8_t *cd, const int8_t *co){
     size_t bb=f->bb; uint32_t slot=L->n, b=slot/32, j=slot%32;
@@ -2904,7 +2977,7 @@ int kci_vec_build_ivf_p(KciVec *v, const KciVecIvfParams *P){
     kv_wipe(cv, n*(size_t)f->M+1); if(cv2) kv_wipe(cv2, n*(size_t)f->M+1);
     free(S); free(S1); free(as); free(cv); free(as2); free(cv2);
     if(!ok){ kv_ivf_free(f); return -1; }
-    kv_ivf_free(v->ivf); v->ivf=f;
+    kv_ivf_free(v->ivf); v->ivf=f; v->flatn=0;
     return 0;
 }
 int kci_vec_set_ivf_codes(KciVec *v, int dims_per_code, float avq_threshold){
@@ -4222,12 +4295,12 @@ static void* exact_worker(void *arg){
 }
 #define KV_SURE_EPS 2e-5f                 /* float rounding of the dots and of the bounds */
 typedef struct { uint32_t row; int d; float rd, e2; } KvSureC;
-struct KvSure { uint32_t n, xbits, nc; float gs, xmax; KvSureC *cl; float e[]; };   /* xbits: xmax while it is made (a float >= 0 orders as its bits) */
+struct KvSure { uint32_t n, xbits, nc, cap; float gs, xmax; KvSureC *cl; float e[]; };   /* xbits: xmax while it is made (a float >= 0 orders as its bits) */
 static int kv_sure_on = 1;
 static long kv_sure_hits;                 /* searches answered this way (the tests look) */
 static long kv_sure_fcalls;
 static long kv_sure_skipped;              /* rows left out by the short rows, all searches */
-struct KvSureS { int m; uint32_t n; float gs, g2, hhat; float *mu, *B, *eh, *t; int8_t *h; };   /* B: m rows of dim; h: n rows of m; eh, t: per row */
+struct KvSureS { int m; uint32_t n, cap; float gs, g2, hhat; float *mu, *B, *eh, *t; int8_t *h; };   /* B: m rows of dim; h: n rows of m; eh, t: per row */
 static void kv_sures_free(struct KvSureS *x){ if(!x) return; free(x->mu); free(x->B); free(x->eh); free(x->t); free(x->h); free(x); }
 static void kv_sure_drop(KciVec *v){ struct KvSure *p=__atomic_exchange_n(&v->sure, NULL, __ATOMIC_ACQ_REL); if(p) free(p->cl); free(p);
     if(v->sures){ kv_sures_free(v->sures); v->sures=NULL; } }
@@ -4242,51 +4315,102 @@ static void kv_sure_mk_run(void *a, size_t lo, size_t hi){ KvSureMk *m=a; KciVec
     float f=(float)xm; uint32_t fb, o=__atomic_load_n(&m->u->xbits, __ATOMIC_RELAXED); memcpy(&fb, &f, 4);
     while(fb>o && !__atomic_compare_exchange_n(&m->u->xbits, &o, fb, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)){ }
 }
+static void kv_sure_side(KciVec *v, struct KvSure *u, uint32_t i, KvSureC *o){      /* a marked row: its worst coordinate apart */
+    const int D=v->dim; const double inv=1.0/(double)v->gs;
+    const float *x=v->vf+(size_t)i*D; const int8_t *c=v->vq+(size_t)i*D; double s=0, w=0, wt=0; int wd=0;
+    u->e[i]=-u->e[i];
+    for(int d=0;d<D;d++){ double t=(double)x[d]-(double)c[d]*inv; s+=t*t; if(fabs(t)>w){ w=fabs(t); wt=t; wd=d; } }
+    s-=wt*wt; if(s<0) s=0;
+    o->row=i; o->d=wd; o->rd=(float)wt; o->e2=(float)(sqrt(s)*(1.0+1e-6)+fabs(wt)*1e-6+1e-7);
+}
 static const struct KvSure *kv_sure_get(KciVec *v, int threads){
     struct KvSure *p=__atomic_load_n(&v->sure, __ATOMIC_ACQUIRE);
     if(p && p->n==v->count && p->gs==v->gs) return p;
     struct KvSure *u=malloc(sizeof(struct KvSure)+(size_t)v->count*sizeof(float)); if(!u) return NULL;
-    u->n=v->count; u->gs=v->gs; u->xmax=0; u->xbits=0;
+    u->n=v->count; u->cap=v->count; u->gs=v->gs; u->xmax=0; u->xbits=0;
     KvSureMk m; m.v=v; m.u=u;
     kv_par(v->count, threads, kv_sure_mk_run, &m);
     memcpy(&u->xmax, &u->xbits, 4);
     u->nc=0; u->cl=NULL;
-    { uint32_t nc=0; const int D=v->dim; const double inv=1.0/(double)v->gs;
+    { uint32_t nc=0;
       for(uint32_t i=0;i<u->n;i++) nc += u->e[i]<0;
       KvSureC *cl = nc ? malloc(sizeof(KvSureC)*(size_t)nc) : NULL; uint32_t k=0;
       for(uint32_t i=0;i<u->n;i++){ if(!(u->e[i]<0)) continue;
-          u->e[i]=-u->e[i]; if(!cl) continue;                 /* no memory for the list: the plain bound, still true */
-          const float *x=v->vf+(size_t)i*D; const int8_t *c=v->vq+(size_t)i*D; double s=0, w=0, wt=0; int wd=0;
-          for(int d=0;d<D;d++){ double t=(double)x[d]-(double)c[d]*inv; s+=t*t; if(fabs(t)>w){ w=fabs(t); wt=t; wd=d; } }
-          s-=wt*wt; if(s<0) s=0;
-          cl[k].row=i; cl[k].d=wd; cl[k].rd=(float)wt; cl[k].e2=(float)(sqrt(s)*(1.0+1e-6)+fabs(wt)*1e-6+1e-7); k++; }
+          if(!cl){ u->e[i]=-u->e[i]; continue; }              /* no memory for the list: the plain bound, still true */
+          kv_sure_side(v, u, i, &cl[k++]); }
       u->cl=cl; u->nc=cl ? k : 0; }
     if(__atomic_compare_exchange_n(&v->sure, &p, u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)){ if(p) free(p->cl); free(p); return u; }
     free(u->cl); free(u);                       /* another search made it meanwhile */
     p=__atomic_load_n(&v->sure, __ATOMIC_ACQUIRE);
     return (p && p->n==v->count && p->gs==v->gs) ? p : NULL;
 }
-static inline float kv_fi8dot(int dim, const float *a, const int8_t *b){ float s=0; for(int d=0;d<dim;d++) s+=a[d]*(float)b[d]; return s; }
+static inline float kv_fi8dot(int dim, const float *a, const int8_t *b){
+    int i=0; float s=0;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 s0=_mm256_setzero_ps(), s1=s0;
+    for(; i+16<=dim; i+=16){ const __m128i c=_mm_loadu_si128((const __m128i*)(b+i));
+        s0=KV_FMADD256(_mm256_loadu_ps(a+i),   _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c)), s0);
+        s1=KV_FMADD256(_mm256_loadu_ps(a+i+8), _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(c,8))), s1); }
+    s0=_mm256_add_ps(s0,s1);
+    __m128 h=_mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0,1));
+    h=_mm_add_ps(h,_mm_movehl_ps(h,h)); h=_mm_add_ss(h,_mm_shuffle_ps(h,h,1)); s=_mm_cvtss_f32(h);
+#elif KV_A64
+    float32x4_t s0=vdupq_n_f32(0), s1=s0;
+    for(; i+8<=dim; i+=8){ const int16x8_t c=vmovl_s8(vld1_s8(b+i));
+        s0=vfmaq_f32(s0,vld1q_f32(a+i),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(c))));
+        s1=vfmaq_f32(s1,vld1q_f32(a+i+4),vcvtq_f32_s32(vmovl_high_s16(c))); }
+    s=vaddvq_f32(vaddq_f32(s0,s1));
+#endif
+    for(; i<dim; i++) s+=a[i]*(float)b[i];
+    return s; }
+typedef struct { KciVec *v; const float *uq; const struct KvSure *u; He *c; float *low; double inv; float qlen; } KvSureP;
+static void kv_sure_p2(void *a, size_t lo, size_t hi){ KvSureP *j=a; KciVec *v=j->v; const struct KvSure *u=j->u; const int D=v->dim;
+    for(size_t i=lo;i<hi;i++){ const uint32_t r=j->c[i].id;
+        if(i+6<hi) KV_PF_SPAN(vrow(v, j->c[i+6].id), (size_t)D);
+        float b=(float)((double)kv_fi8dot(D, j->uq, vrow(v, r))*j->inv), er=u->e[r];
+        if(u->nc){ uint32_t a0=0, a1=u->nc;                   /* a row with a cut-off coordinate: that coordinate exactly */
+            while(a0<a1){ uint32_t am=(a0+a1)/2; if(u->cl[am].row<r) a0=am+1; else a1=am; }
+            if(a0<u->nc && u->cl[a0].row==r){ b+=j->uq[u->cl[a0].d]*u->cl[a0].rd; er=u->cl[a0].e2; } }
+        const float sl=j->qlen*er+KV_SURE_EPS; j->low[i]=b-sl; j->c[i].d=b+sl; } }
+static void kv_sure_p3(void *a, size_t lo, size_t hi){ KvSureP *j=a; KciVec *v=j->v; const int D=v->dim;
+    for(size_t i=lo;i<hi;i++){ if(i+4<hi) KV_VF_PF(v, j->c[i+4].id);
+        j->c[i].d=fdot(D, j->uq, v->vf+(size_t)j->c[i].id*D); } }
 typedef struct { KciVec *v; const int8_t *q; const float *e; double inv2; float eqn, xmax, qr; int qd; uint32_t lo, hi; int K; float nearw; Heap h; He *c; int cn, oom;
                  const struct KvSureS *sh; const int8_t *qh; double inv2h; float cq, s0, qhn, qpn; long skip0; float seed; int has_seed;
-                 KciVecFilter filt; void *fctx; long fcalls; } SureJob;
+                 KciVecFilter filt; void *fctx; long fcalls; const float *uq; float *est; Heap top; int ntop; } SureJob;
+static void *sure_estimate(void *arg){
+    SureJob *j=arg; KciVec *v=j->v; const float *e=j->e; const struct KvSureS *sh=j->sh; float *est=j->est;
+    hp_init(&j->top, j->ntop, 0); if(!j->top.a) return NULL;
+    for(uint32_t i=j->lo;i<j->hi;i++){ float mid;
+        if(v->dead && v->dead[i]){ est[i]=-INFINITY; continue; }
+        if(sh){ mid=j->cq + (float)((double)sdot_n(sh->m, j->qh, sh->h+(size_t)i*sh->m)*j->inv2h); est[i]=mid + j->s0 + j->qhn*sh->eh[i] + j->qpn*sh->t[i]; }
+        else { const int8_t *ci=vrow(v,i); mid=(float)((double)sdot(v, j->q, ci)*j->inv2) + (j->qd>=0 ? j->qr*(float)ci[j->qd] : 0.0f);
+            est[i]=mid + (j->eqn*(j->xmax+e[i])+e[i]+KV_SURE_EPS); }
+        if(j->top.n<j->ntop || mid>hp_top(&j->top).d){
+            if(j->filt){ j->fcalls++; if(!j->filt(v->vid[i], j->fctx)) continue; }
+            if(j->top.n==j->ntop) hp_pop(&j->top);
+            hp_push(&j->top, mid, i); } }
+    return NULL;
+}
 static void *sure_worker(void *arg){
     SureJob *j=arg; KciVec *v=j->v; const int K=j->K; const float *e=j->e; int cap=0; const struct KvSureS *sh=j->sh;
     j->skip0=0; j->fcalls=0;
     hp_init(&j->h, K, 0); j->c=NULL; j->cn=0; j->oom=0;      /* min-heap: the K best lower ends */
     if(!j->h.a){ j->oom=1; return NULL; }
     for(uint32_t i=j->lo;i<j->hi;i++){
+        if(j->est && j->has_seed && j->est[i]<j->seed-j->nearw){ j->skip0+=sh!=NULL; continue; }
         if(v->dead && v->dead[i]) continue;
         /* the line a row must reach */
         float line=j->seed; int has=j->has_seed;
         if(j->h.n==K && (!has || hp_top(&j->h).d>line)){ line=hp_top(&j->h).d; has=1; }
-        if(sh && has){                                        /* pass 0: the short rotated row and the length of the rest */
+        if(sh && has && !j->est){                             /* pass 0: the short rotated row and the length of the rest */
             const float up0=j->cq + (float)((double)sdot_n(sh->m, j->qh, sh->h+(size_t)i*sh->m)*j->inv2h) + j->s0 + j->qhn*sh->eh[i] + j->qpn*sh->t[i];
             if(up0<line-j->nearw){ j->skip0++; continue; } }
         const int8_t *ci=vrow(v,i);
-        const float mid=(float)((double)sdot(v, j->q, ci)*j->inv2) + (j->qd>=0 ? j->qr*(float)ci[j->qd] : 0.0f), sl=j->eqn*(j->xmax+e[i])+e[i]+KV_SURE_EPS, up=mid+sl, lw=mid-sl;
+        const float mid=(float)((double)sdot(v, j->q, ci)*j->inv2) + (j->qd>=0 ? j->qr*(float)ci[j->qd] : 0.0f), sl=j->eqn*(j->xmax+e[i])+e[i]+KV_SURE_EPS; float up=mid+sl, lw=mid-sl;
         if(has && up<line-j->nearw) continue;                  /* K rows are proven better */
         if(j->filt){ j->fcalls++; if(!j->filt(v->vid[i], j->fctx)) continue; }
+        if(j->uq){ const float f=fdot(v->dim, j->uq, v->vf+(size_t)i*v->dim); up=f+KV_SURE_EPS; lw=f-KV_SURE_EPS; if(has && up<line-j->nearw) continue; }
         if(j->cn==cap){ int nc=cap ? cap*2 : 4096; He *t=realloc(j->c, sizeof(He)*(size_t)nc); if(!t){ j->oom=1; return NULL; } j->c=t; cap=nc; }
         j->c[j->cn].d=up; j->c[j->cn++].id=i;
         if(j->h.n<K) hp_push(&j->h, lw, i);
@@ -4295,7 +4419,7 @@ static void *sure_worker(void *arg){
     return NULL;
 }
 static int kv_sure_top(KciVec *v, const float *uq, int K, int kk, int T, KciVecFilter filt, void *fctx, Heap *g){
-    if(!kv_sure_on || !v->built || v->gN!=v->count || !v->vq || !(v->gs>0) || v->count<4096u) return -1;
+    if(!kv_sure_on || !KV_ROWS_OK(v) || !v->vq || !(v->gs>0) || v->count<4096u) return -1;
     const struct KvSure *u=kv_sure_get(v, T); if(!u) return -1;
     const int D=v->dim; const double inv=1.0/(double)v->gs;
     int8_t *q=malloc((size_t)D); if(!q) return -1;
@@ -4322,7 +4446,7 @@ static int kv_sure_top(KciVec *v, const float *uq, int K, int kk, int T, KciVecF
             s0=(float)(sqrt(e0)*(1.0+1e-5)*sh->hhat) + 2.0f*KV_SURE_EPS + 1e-5f*(float)fabs(c0);
             kv_wipe(qh, sizeof(float)*(size_t)(m+D)); free(qh); } }
     float seed=0; int has_seed=0;
-    { const int ef = K<32 ? 64 : 2*K; uint64_t *sid=malloc(sizeof(uint64_t)*(size_t)ef); float *ssc=malloc(sizeof(float)*(size_t)ef);
+    if(v->built){ const int ef = K<32 ? 64 : 2*K; uint64_t *sid=malloc(sizeof(uint64_t)*(size_t)ef); float *ssc=malloc(sizeof(float)*(size_t)ef);
       Scr sc; scr_init(&sc, v->gN, ef+16);
       if(sid && ssc && sc.bm && ef<=4096){
           int no=search_with_scr(v, q, ef, ef, &sc, sid, ssc), c=0;
@@ -4333,18 +4457,31 @@ static int kv_sure_top(KciVec *v, const float *uq, int K, int kk, int T, KciVecF
           if(c>=K){ qsort(ssc, (size_t)c, sizeof(float), kv_f_cmp); seed=ssc[c-K]-KV_SURE_EPS; has_seed=1; } }
       scr_free(&sc); free(sid); free(ssc); }
     pthread_t th[64]; SureJob jobs[64]; uint32_t per=v->count/(uint32_t)T; int bad=0, rc=-1;
+    float *est = v->built ? NULL : kv_big_alloc(sizeof(float)*(size_t)v->count);      /* none: the scan finds its line as it goes */
     for(int t=0;t<T;t++){
         jobs[t].v=v; jobs[t].q=q; jobs[t].e=u->e; jobs[t].inv2=inv*inv; jobs[t].eqn=eqn; jobs[t].xmax=u->xmax; jobs[t].K=K; jobs[t].nearw=nearw;
         jobs[t].qd=qd; jobs[t].qr=(float)(qwt*inv);
-        jobs[t].seed=seed; jobs[t].has_seed=has_seed;
+        jobs[t].seed=seed; jobs[t].has_seed=has_seed; jobs[t].uq = v->built ? NULL : uq;
         jobs[t].sh=sh; jobs[t].qh=qhc; jobs[t].inv2h=sh ? 1.0/((double)sh->g2*sh->g2) : 0; jobs[t].cq=cq; jobs[t].s0=s0; jobs[t].qhn=qhn; jobs[t].qpn=qpn;
         jobs[t].filt=filt; jobs[t].fctx=fctx; jobs[t].lo=(uint32_t)t*per; jobs[t].hi=(t==T-1) ? v->count : (uint32_t)(t+1)*per;
-        if(t<T-1) pthread_create(&th[t], NULL, sure_worker, &jobs[t]);
+        jobs[t].est=est; jobs[t].top.a=NULL; jobs[t].top.n=0; jobs[t].ntop = K<32 ? 64 : 2*K; jobs[t].fcalls=0;
     }
+    if(est){                                                     /* the line from the rows that look best */
+        for(int t=0;t<T-1;t++) pthread_create(&th[t], NULL, sure_estimate, &jobs[t]);
+        sure_estimate(&jobs[T-1]);
+        for(int t=0;t<T-1;t++) pthread_join(th[t], NULL);
+        size_t nt=0, c=0; int good=1; for(int t=0;t<T;t++){ nt+=(size_t)jobs[t].top.n; good &= jobs[t].top.a!=NULL; }
+        float *ssc=malloc(sizeof(float)*(nt ? nt : 1));
+        if(ssc && good) for(int t=0;t<T;t++) for(int i=0;i<jobs[t].top.n;i++) ssc[c++]=fdot(D, uq, v->vf+(size_t)jobs[t].top.a[i].id*D);
+        if(c>=(size_t)K){ qsort(ssc, c, sizeof(float), kv_f_cmp); seed=ssc[c-(size_t)K]-KV_SURE_EPS; has_seed=1; }
+        free(ssc);
+        for(int t=0;t<T;t++){ free(jobs[t].top.a); jobs[t].top.a=NULL; jobs[t].seed=seed; jobs[t].has_seed=has_seed; if(!good) jobs[t].est=NULL; }
+        if(!good){ free(est); est=NULL; } }
+    for(int t=0;t<T-1;t++) pthread_create(&th[t], NULL, sure_worker, &jobs[t]);
     sure_worker(&jobs[T-1]);
     for(int t=0;t<T-1;t++) pthread_join(th[t], NULL);
     size_t tot=0; for(int t=0;t<T;t++){ bad|=jobs[t].oom; tot+=(size_t)jobs[t].cn; __atomic_fetch_add(&kv_sure_fcalls, jobs[t].fcalls, __ATOMIC_RELAXED); }
-    Heap lw; lw.a=NULL; He *c=NULL; Heap l2; l2.a=NULL;
+    Heap lw; lw.a=NULL; He *c=NULL; Heap l2; l2.a=NULL; float *low=NULL;
     if(bad) goto out;
     hp_init(&lw, K, 0); if(!lw.a) goto out;
     for(int t=0;t<T;t++) for(int i=0;i<jobs[t].h.n;i++){ float d=jobs[t].h.a[i].d;
@@ -4354,30 +4491,28 @@ static int kv_sure_top(KciVec *v, const float *uq, int K, int kk, int T, KciVecF
     c=malloc(sizeof(He)*(tot ? tot : 1)); if(!c) goto out;
     hp_init(&l2, K, 0); if(!l2.a) goto out;
     size_t m=0;
-    for(int t=0;t<T;t++) for(int i=0;i<jobs[t].cn;i++){ He x=jobs[t].c[i];
-        if(full && x.d<thr) continue;
-        float b=(float)((double)kv_fi8dot(D, uq, vrow(v, x.id))*inv), er=u->e[x.id];
-        if(u->nc){ uint32_t a0=0, a1=u->nc;                   /* a row with a cut-off coordinate: that coordinate exactly */
-            while(a0<a1){ uint32_t am=(a0+a1)/2; if(u->cl[am].row<x.id) a0=am+1; else a1=am; }
-            if(a0<u->nc && u->cl[a0].row==x.id){ b+=uq[u->cl[a0].d]*u->cl[a0].rd; er=u->cl[a0].e2; } }
-        const float sl=qlen*er+KV_SURE_EPS, low=b-sl;
-        c[m].d=b+sl; c[m++].id=x.id;
-        if(l2.n<K) hp_push(&l2, low, 0); else if(low>hp_top(&l2).d){ hp_pop(&l2); hp_push(&l2, low, 0); } }
+    for(int t=0;t<T;t++) for(int i=0;i<jobs[t].cn;i++){ He x=jobs[t].c[i]; if(!(full && x.d<thr)) c[m++]=x; }
+    low=malloc(sizeof(float)*(m ? m : 1)); if(!low) goto out;
+    KvSureP pj={ v, uq, u, c, low, inv, qlen };
+    #define KV_SURE_T(n) ((size_t)T>(n)/512 ? (int)((n)/512)+1 : T)        /* a thread for at least 512 rows */
+    kv_par(m, KV_SURE_T(m), kv_sure_p2, &pj);
+    for(size_t i=0;i<m;i++){ if(l2.n<K) hp_push(&l2, low[i], 0); else if(low[i]>hp_top(&l2).d){ hp_pop(&l2); hp_push(&l2, low[i], 0); } }
     int full2=l2.n==K; float thr2=full2 ? hp_top(&l2).d-nearw : 0.0f;
     if(has_seed && (!full2 || seed-nearw>thr2)){ full2=1; thr2=seed-nearw; }
     hp_init(g, kk, 0); if(!g->a) goto out;
-    for(size_t i=0;i<m;i++){ if(full2 && c[i].d<thr2) continue;
-        const float sc=fdot(D, uq, v->vf+(size_t)c[i].id*D);
+    size_t m3=0; for(size_t i=0;i<m;i++) if(!(full2 && c[i].d<thr2)) c[m3++]=c[i];
+    kv_par(m3, KV_SURE_T(m3), kv_sure_p3, &pj);
+    for(size_t i=0;i<m3;i++){ const float sc=c[i].d;
         if(g->n<kk) hp_push(g, sc, c[i].id);
         else if(sc>hp_top(g).d){ hp_pop(g); hp_push(g, sc, c[i].id); } }
     { long sk=0; for(int t=0;t<T;t++) sk+=jobs[t].skip0; __atomic_fetch_add(&kv_sure_skipped, sk, __ATOMIC_RELAXED); }
     if(getenv("KV_SURE_V")){ long sk=0; for(int t=0;t<T;t++) sk+=jobs[t].skip0;
-        fprintf(stderr, "kv_sure: %u rows, after the integer pass %zu, after the float question %zu, left out by the short rows %ld\n", v->count, tot, m, sk); }
+        fprintf(stderr, "kv_sure: %u rows, after the integer pass %zu, after the line %zu, after the float question %zu, left out by the short rows %ld\n", v->count, tot, m, m3, sk); }
     __atomic_fetch_add(&kv_sure_hits, 1, __ATOMIC_RELAXED);
     rc=0;
 out:
     for(int t=0;t<T;t++){ free(jobs[t].h.a); free(jobs[t].c); }
-    free(lw.a); free(l2.a); free(c); kv_wipe(q, (size_t)D); free(q);
+    free(lw.a); free(l2.a); free(c); free(low); free(est); kv_wipe(q, (size_t)D); free(q);
     if(qhc){ kv_wipe(qhc, (size_t)sh->m); free(qhc); }
     return rc;
 }
@@ -4402,30 +4537,94 @@ static void kv_ss_run(void *a, size_t lo, size_t hi){ KvSsJob *j=a; KciVec *v=j-
     { int w=(int)(lo*64/(v->count ? v->count : 1)); if(w>63) w=63; if(sqrt(hh)>j->hh[w]) j->hh[w]=sqrt(hh); }
     kv_wipe(xc, sizeof(float)*(size_t)(2*D+m)); free(xc);
 }
-static void kv_ss_orth(float *B, int m, int D){              /* modified Gram-Schmidt on the rows, twice, in double */
-    double *w=malloc(sizeof(double)*(size_t)D); if(!w) return;
+static void kv_ss_orth(float *B, int m, int D){
     for(int pass=0;pass<2;pass++) for(int i=0;i<m;i++){ float *bi=B+(size_t)i*D;
-        for(int d=0;d<D;d++) w[d]=bi[d];
-        for(int k=0;k<i;k++){ const float *bk=B+(size_t)k*D; double f=0; for(int d=0;d<D;d++) f+=w[d]*bk[d]; for(int d=0;d<D;d++) w[d]-=f*bk[d]; }
-        double n=0; for(int d=0;d<D;d++) n+=w[d]*w[d];
-        n = n>1e-30 ? 1.0/sqrt(n) : 0.0;
-        for(int d=0;d<D;d++) bi[d]=(float)(w[d]*n); }
-    free(w);
+        for(int k=0;k<i;k++){ const float *bk=B+(size_t)k*D, f=fdot(D, bi, bk); for(int d=0;d<D;d++) bi[d]-=f*bk[d]; }
+        double n=0; for(int d=0;d<D;d++) n+=(double)bi[d]*bi[d];
+        const float g = n>1e-30 ? (float)(1.0/sqrt(n)) : 0.0f;
+        for(int d=0;d<D;d++) bi[d]*=g; }
 }
-/* min_share > 0: when the m directions hold less of the sample's spread than that, nothing is made (returns 1) */
+#ifndef KV_SS_FLOOR
+#define KV_SS_FLOOR 2e7                /* a test may set it */
+#endif
+#define KV_SS_OUT 1.5                     /* a whole row out of order costs this many times its bytes */
+#define KV_SS_NQ 32
+#define KV_SS_TOP 24                      /* kept per question by their 1-byte scores, then scored with the floats */
+typedef struct { KciVec *v; const int8_t *qc; const uint32_t *own; int nq; Heap top[KV_SS_NQ]; pthread_mutex_t mu; int oom; } KvSsTop;
+static void kv_ss_top_run(void *a, size_t lo, size_t hi){ KvSsTop *J=a; KciVec *v=J->v; const size_t D=(size_t)v->dim; Heap h[KV_SS_NQ]; int bad=0;
+    for(int t=0;t<J->nq;t++){ hp_init(&h[t], KV_SS_TOP, 0); bad |= !h[t].a; }
+    if(!bad) for(size_t b=lo;b<hi;b+=256){ const size_t e = b+256<hi ? b+256 : hi;
+        for(int t=0;t<J->nq;t++) for(size_t i=b;i<e;i++){
+            const float d=(float)sdot(v, J->qc+(size_t)t*D, vrow(v,(uint32_t)i));
+            if(h[t].n==KV_SS_TOP && d<=hp_top(&h[t]).d) continue;
+            if((uint32_t)i==J->own[t] || (v->dead && v->dead[i])) continue;
+            if(h[t].n==KV_SS_TOP) hp_pop(&h[t]);
+            hp_push(&h[t], d, (uint32_t)i); } }
+    pthread_mutex_lock(&J->mu); J->oom |= bad;
+    if(!bad) for(int t=0;t<J->nq;t++) for(int i=0;i<h[t].n;i++){ Heap *g=&J->top[t]; const He c=h[t].a[i];
+        if(g->n<KV_SS_TOP) hp_push(g, c.d, c.id); else if(c.d>hp_top(g).d){ hp_pop(g); hp_push(g, c.d, c.id); } }
+    pthread_mutex_unlock(&J->mu);
+    for(int t=0;t<J->nq;t++) free(h[t].a);
+}
+static int kv_ss_choose(KciVec *v, const struct KvSureS *x, const float *A, const float *Y, uint32_t S, int M, int step, int threads){
+    const int D=v->dim, NQ=KV_SS_NQ, ng=M/step; const uint32_t n=v->count; int best=0;
+    double *left=calloc((size_t)ng, sizeof(double)), *rr=malloc(sizeof(double)*(size_t)S); float *q=malloc(sizeof(float)*(size_t)(D+M)), *qh=q ? q+D : NULL;
+    int8_t *qc=malloc((size_t)D*(size_t)NQ); uint32_t own[KV_SS_NQ]; KvSsTop J; memset(&J, 0, sizeof J); Scr sc; scr_init(&sc, v->built ? v->gN : 1, 80); uint64_t sid[64]; float ssc[64]; int used=0;
+    if(!left || !rr || !q || !qc || !sc.bm){ best=-1; goto out; }
+    for(int pass=v->built ? 1 : 0; pass<2; pass++){              /* pass 0, without a graph: the codes of all the questions */
+    if(pass==1 && !v->built){
+        J.v=v; J.qc=qc; J.own=own; J.nq=NQ; pthread_mutex_init(&J.mu, NULL);
+        for(int t=0;t<NQ;t++){ hp_init(&J.top[t], KV_SS_TOP, 0); J.oom |= !J.top[t].a; }
+        if(!J.oom) kv_par(n, threads, kv_ss_top_run, &J);
+        pthread_mutex_destroy(&J.mu);
+        if(J.oom){ best=-1; goto out; }
+        (void)kv_sure_get(v, default_threads(threads)); }
+    for(int t=0;t<NQ;t++){ const uint32_t r=(uint32_t)(((uint64_t)n*(2u*(uint32_t)t+1))/(2u*(uint32_t)NQ)); int8_t *qt=qc+(size_t)t*D;
+        own[t]=r;
+        if(v->dead && v->dead[r]){ memset(qt, 0, (size_t)D); continue; }
+        memcpy(q, v->vf+(size_t)r*D, sizeof(float)*(size_t)D);
+        if(v->l2) for(int d=v->udim; d<D; d++) q[d]=0;          /* a question has nothing in the engine's own coordinates */
+        l2norm(D, q, q); sq_encode_q(v, q, qt);
+        if(pass==0) continue;
+        int c=0;
+        if(v->built){ const int no=search_with_scr(v, qt, 64, 64, &sc, sid, ssc);
+            for(int i=0;i<no;i++){ const uint32_t k=h_get(v, sid[i]); if(k!=KV_HEMPTY && k<n && k!=r) ssc[c++]=fdot(D, q, v->vf+(size_t)k*D); } }
+        else for(int i=0;i<J.top[t].n;i++) ssc[c++]=fdot(D, q, v->vf+(size_t)J.top[t].a[i].id*D);
+        if(c<10) continue;
+        qsort(ssc, (size_t)c, sizeof(float), kv_f_cmp); const double line=ssc[c-10];
+        double qm=0, qq=0; for(int d=0;d<D;d++){ qm+=(double)q[d]*x->mu[d]; qq+=(double)q[d]*q[d]; }
+        for(int i=0;i<M;i++) qh[i]=fdot(D, x->B+(size_t)i*D, q);
+        for(uint32_t s=0;s<S;s++){ const float *a=A+(size_t)s*D; double e=0; if(!used){ for(int d=0;d<D;d++) e+=(double)a[d]*a[d]; rr[s]=e; } }
+        used++;
+        for(uint32_t s=0;s<S;s++){ const float *y=Y+(size_t)s*M; double in=qm, rest=rr[s], qr=qq;
+            for(int g=0;g<ng;g++){ double f=0, yy=0, hh=0;
+                for(int i=g*step;i<(g+1)*step;i++){ f+=(double)qh[i]*y[i]; yy+=(double)y[i]*y[i]; hh+=(double)qh[i]*qh[i]; }
+                in+=f; rest-=yy; qr-=hh;
+                left[g] += in + sqrt(rest>0 && qr>0 ? rest*qr : 0) + 0.6*sqrt((double)(g+1)*step)/x->g2 >= line; } } } }
+    if(used<8) goto out;
+    double low=0.8*D;
+    for(int g=0;g<ng;g++){ const double c=(g+1)*step + 8 + KV_SS_OUT*D*left[g]/((double)used*S); if(c<low){ low=c; best=(g+1)*step; } }
+out:
+    for(int t=0;t<NQ;t++) free(J.top[t].a);
+    scr_free(&sc); free(left); free(rr); if(q) kv_wipe(q, sizeof(float)*(size_t)(D+M)); free(q); if(qc) kv_wipe(qc, (size_t)D*(size_t)NQ); free(qc);
+    return best;
+}
+#define KV_SS_AUTO 0x7fffffff
 static int kv_exact_short_(KciVec *v, int m, int threads, float min_share, float *out_share){
+    const int choose = m==KV_SS_AUTO; int grid=0;
     if(!v || KV_RO(v)) return -1;
     kv_sures_free(v->sures); v->sures=NULL;
     if(m<0) return 0;                                                  /* dropped */
-    if(v->so || !(v->keepf && v->vf) || !v->built || v->gN!=v->count || !(v->gs>0) || v->count<4096u) return -1;
+    if(v->so || !(v->keepf && v->vf) || !KV_ROWS_OK(v) || !(v->gs>0) || v->count<4096u) return -1;
     const int D=v->dim; const uint32_t n=v->count;
+    if(choose && (double)n*D<KV_SS_FLOOR){ if(out_share) *out_share=0; return 1; }
+    if(choose){ grid = D>=256 ? D/256*16 : 8; m=D*3/8/grid*grid; while(m>1024) m-=grid; }
     if(m==0) m=D/4;
     if(m<8 || m>D/2 || m>1024) return -1;
     const uint32_t S = n<4096u ? n : 4096u; const size_t step=n/S;
     struct KvSureS *x=calloc(1, sizeof *x); float *A=malloc(sizeof(float)*(size_t)S*D), *Y=malloc(sizeof(float)*(size_t)S*m);
-    if(x){ x->m=m; x->n=n; x->gs=v->gs; x->mu=calloc((size_t)D, sizeof(float)); x->B=malloc(sizeof(float)*(size_t)m*D);
-        x->eh=malloc(sizeof(float)*(size_t)n); x->t=malloc(sizeof(float)*(size_t)n); x->h=malloc((size_t)n*m); }
-    if(!x || !A || !Y || !x->mu || !x->B || !x->eh || !x->t || !x->h){ kv_sures_free(x); free(A); free(Y); return -1; }
+    if(x){ x->m=m; x->n=n; x->gs=v->gs; x->mu=calloc((size_t)D, sizeof(float)); x->B=malloc(sizeof(float)*(size_t)m*D); }
+    if(!x || !A || !Y || !x->mu || !x->B){ kv_sures_free(x); free(A); free(Y); return -1; }
     { double *mu=calloc((size_t)D, sizeof(double)); if(!mu){ kv_sures_free(x); free(A); free(Y); return -1; }
       for(uint32_t s=0;s<S;s++){ const float *r=v->vf+(size_t)s*step*D; for(int d=0;d<D;d++) mu[d]+=r[d]; }
       for(int d=0;d<D;d++) x->mu[d]=(float)(mu[d]/S);
@@ -4447,18 +4646,84 @@ static int kv_exact_short_(KciVec *v, int m, int threads, float min_share, float
       qsort(mx, S, sizeof(float), cmpf);
       float p=mx[(uint32_t)(0.99*(double)(S-1))]; free(mx);
       x->g2 = p>1e-12f ? 127.0f/p : 127.0f;
+      if(choose){ const int M=m, mm=kv_ss_choose(v, x, A, Y, S, M, grid, threads); double h=0; const int at = mm>0 ? mm : D/4<M ? D/4 : M;
+          for(uint32_t s=0;s<S;s++) for(int i=0;i<at;i++){ const double y=Y[(size_t)s*M+i]; h+=y*y; }
+          if(out_share) *out_share = all>0 ? (float)(h/all) : 0.0f;
+          if(mm<=0){ kv_sures_free(x); kv_wipe(A, sizeof(float)*(size_t)S*D); free(A); kv_wipe(Y, sizeof(float)*(size_t)S*M); free(Y); return mm<0 ? -1 : 1; }
+          kv_wipe(Y, sizeof(float)*(size_t)S*M); m=x->m=mm; }        /* the first m rows of B: the strongest directions come first */
       const float share = all>0 ? (float)(in/all) : 0.0f;
-      if(out_share) *out_share = share;
+      if(out_share && !choose) *out_share = share;
       if(min_share>0 && !(share>=min_share)){ kv_sures_free(x); kv_wipe(A, sizeof(float)*(size_t)S*D); free(A); kv_wipe(Y, sizeof(float)*(size_t)S*m); free(Y); return 1; } }
     kv_wipe(A, sizeof(float)*(size_t)S*D); free(A); kv_wipe(Y, sizeof(float)*(size_t)S*m); free(Y);
+    x->eh=kv_big_alloc(sizeof(float)*(size_t)n); x->t=kv_big_alloc(sizeof(float)*(size_t)n); x->h=kv_big_alloc((size_t)n*m);
+    if(!x->eh || !x->t || !x->h){ kv_sures_free(x); return -1; }
     j.phase=2; kv_par(n, threads, kv_ss_run, &j);
     { double hh=0; for(int i=0;i<64;i++) if(j.hh[i]>hh) hh=j.hh[i]; x->hhat=(float)(hh*(1.0+1e-5)+1e-6); }
     v->sures=x;
     return 0;
 }
-int kci_vec_exact_short(KciVec *v, int m, int threads, float *out_share){ return kv_exact_short_(v, m, threads, 0.0f, out_share); }
+static void kv_sure_add(KciVec *v, uint32_t i){
+    struct KvSure *u=v->sure; struct KvSureS *x=v->sures;
+    if(!u && !x) return;
+    const uint32_t room = i+1+(i>>3)+64;
+    if(room<=i || (u && (u->n!=i || u->gs!=v->gs)) || (x && (x->n!=i || x->gs!=v->gs))) goto drop;
+    if(u){
+        if(u->cap<i+1){ struct KvSure *t=realloc(u, sizeof(struct KvSure)+(size_t)room*sizeof(float)); if(!t) goto drop;
+            t->cap=room; v->sure=u=t; }
+        KvSureMk m; m.v=v; m.u=u; kv_sure_mk_run(&m, i, (size_t)i+1); memcpy(&u->xmax, &u->xbits, 4);
+        if(u->e[i]<0){ KvSureC c, *t=realloc(u->cl, sizeof(KvSureC)*((size_t)u->nc+1));
+            kv_sure_side(v, u, i, &c);
+            if(t){ u->cl=t; t[u->nc++]=c; } }          /* no memory: the plain bound, still true */
+        u->n=i+1; }
+    if(x){ const size_t m=(size_t)x->m;
+        if(x->cap<i+1){ float *a=realloc(x->eh, sizeof(float)*(size_t)room); if(!a) goto drop; x->eh=a;
+            a=realloc(x->t, sizeof(float)*(size_t)room); if(!a) goto drop; x->t=a;
+            int8_t *h=realloc(x->h, (size_t)room*m); if(!h) goto drop; x->h=h; x->cap=room; }
+        KvSsJob j; memset(&j, 0, sizeof j); j.v=v; j.x=x; j.phase=2; x->eh[i]=-1.0f;
+        kv_ss_run(&j, i, (size_t)i+1);
+        if(x->eh[i]<0) goto drop;                       /* it had no memory for its work space */
+        for(int w=0;w<64;w++){ const float hh=(float)(j.hh[w]*(1.0+1e-5)+1e-6); if(j.hh[w]>0 && hh>x->hhat) x->hhat=hh; }
+        x->n=i+1; }
+    return;
+drop: kv_sure_drop(v);
+}
+int kci_vec_exact_short(KciVec *v, int m, int threads, float *out_share){ return m==KV_SS_AUTO ? -1 : kv_exact_short_(v, m, threads, 0.0f, out_share); }
+int kci_vec_exact_short_auto(KciVec *v, int threads, float *out_share){ return kv_exact_short_(v, KV_SS_AUTO, threads, 0.0f, out_share); }
 int kci_vec_exact_short_if(KciVec *v, int m, int threads, float min_share, float *out_share){
-    return m<0 || !(min_share>0) ? -1 : kv_exact_short_(v, m, threads, min_share, out_share); }
+    return m<0 || m==KV_SS_AUTO || !(min_share>0) ? -1 : kv_exact_short_(v, m, threads, min_share, out_share); }
+#define KV_FEW 8u
+static int kv_few_on = 1;                 /* 0: never (the tests compare the two) */
+static long kv_few_hits;                  /* searches answered this way (the tests look) */
+typedef struct { KciVec *v; const float *uq; const KvHq *hq; int kk, n; Heap *g; uint32_t rows[64]; } KvFew;
+static void kv_few_flush(KvFew *f){ KciVec *v=f->v; const size_t D=(size_t)v->dim; Heap *g=f->g;
+    for(int i=0;i<f->n;i++){ const uint32_t r=f->rows[i];
+        if(!f->hq && i+2<f->n) for(size_t o=16;o<D && o<128;o+=16) __builtin_prefetch(v->vf+(size_t)f->rows[i+2]*D+o);
+        const float sc = f->hq ? kv_vh_dot(v, f->hq, r) : fdot(v->dim, f->uq, v->vf+(size_t)r*D);
+        if(g->n<f->kk) hp_push(g, sc, r);
+        else if(sc>hp_top(g).d){ hp_pop(g); hp_push(g, sc, r); } }
+    f->n=0; }
+static inline void kv_few_id(KvFew *f, uint64_t id){ KciVec *v=f->v; const uint32_t r=h_get(v, id);
+    if(r==KV_HEMPTY || r>=v->count || v->vid[r]!=id || (v->dead && v->dead[r])) return;
+    if(!f->hq) __builtin_prefetch(v->vf+(size_t)r*v->dim);
+    f->rows[f->n++]=r; if(f->n==64) kv_few_flush(f); }
+static int kv_few_top(KciVec *v, const float *uq, int half, int kk, KciVecFilter filt, void *fctx, Heap *g){
+    if(!kv_few_on || !fctx || !KV_ROWS_OK(v) || !v->hval || (v->tw && v->tw->ntw)) return -1;
+    const KciVecIdBits *b = filt==kci_vec_filter_id_bits ? fctx : NULL; const KciVecIdList *l = filt==kci_vec_filter_id_list ? fctx : NULL;
+    const uint64_t most=v->count/KV_FEW, nw = b ? b->nbits/64 + (b->nbits%64!=0) : 0; uint64_t m=0;
+    if(b){ if(!b->bits) return -1;
+        for(uint64_t w=0;w<nw;w++){ m+=(uint64_t)__builtin_popcountll(b->bits[w]); if(m>most) return -1; } }
+    else if(!l || l->n>most || (l->n && !l->ids)) return -1;
+    int16_t hw[KV_HQ_N(v)]; KvHq hq; if(half) hq=kv_hq(v, uq, hw);
+    hp_init(g, kk, 0); if(!g->a) return -1;
+    KvFew f; f.v=v; f.uq=uq; f.hq=half ? &hq : NULL; f.kk=kk; f.n=0; f.g=g;
+    if(b) for(uint64_t w=0;w<nw;w++){ uint64_t x=b->bits[w];
+            if(w+1==nw && b->nbits%64) x &= (1ULL<<(b->nbits%64))-1;
+            for(;x;x&=x-1) kv_few_id(&f, w*64+(uint64_t)__builtin_ctzll(x)); }
+    else for(uint64_t i=0;i<l->n;i++) if(!i || l->ids[i]!=l->ids[i-1]) kv_few_id(&f, l->ids[i]);
+    kv_few_flush(&f);
+    __atomic_fetch_add(&kv_few_hits, 1, __ATOMIC_RELAXED);
+    return 0;
+}
 static int kv_search_exact_(KciVec *v, const float *query, int k, int threads, KciVecFilter filt, void *fctx,
                             uint64_t *out_ids, float *out_scores){
     if(!v || v->count==0) return -1;
@@ -4474,7 +4739,8 @@ static int kv_search_exact_(KciVec *v, const float *query, int k, int threads, K
     const int adc = !usef && !useh && KV_ADC(v);
     const int kk = (usef && v->vf && k <= 1<<20) ? k+1024 : (adc && k <= 1<<20) ? k+128 : k;
     Heap g; g.a=NULL;
-    const int sure = usef && !v->so && kv_sure_top(v, tmp, k, kk, T, filt, fctx, &g)==0;
+    const int sure = ((usef || useh) && filt && kv_few_top(v, tmp, useh, kk, filt, fctx, &g)==0)
+                     || (usef && !v->so && kv_sure_top(v, tmp, k, kk, T, filt, fctx, &g)==0);
     pthread_t th[64]; ExactJob jobs[64];
     uint32_t per = v->count / T;
     if(!sure){
@@ -4528,7 +4794,7 @@ static int kv_search_exact_(KciVec *v, const float *query, int k, int threads, K
  * (realloc may move it), so they must not run concurrently with searches — pause
  * serving, batch the updates, resume. Bulk loads should still use add()+build(). */
 int64_t kci_vec_insert(KciVec *v, uint64_t id, const float *vec){
-    if(!v || (!v->built && !v->ivf) || KV_RO(v)) return -1;
+    if(!v || (!v->built && !v->ivf && !KV_FLAT(v)) || KV_RO(v)) return -1;
     if(!kv_finite_vec(v, vec)) return -1;
     if(v->l2 && (v->ffn || !v->l2fin || !kv_l2_fits(v, vec))) return -1;
     if(v->ffn && !v->built){
@@ -4549,6 +4815,15 @@ int64_t kci_vec_insert(KciVec *v, uint64_t id, const float *vec){
     if(v->tw) kv_tw_drop(v, id);
     uint32_t i = v->count;
     if(kci_vec_reserve(v, i+1) != 0) return -1;   /* grows vq/vid/vf (keepf) */
+    if(KV_FLAT(v)){
+        if(kv_ensure_dead(v) != 0) return -1;
+        store_float_norm_(v, i, vec);
+        sq_encode_row(v, v->vf+(size_t)i*v->dim, v->vq+(size_t)i*v->dim);
+        v->vid[i]=id; v->dead[i]=0; v->count=v->flatn=i+1;
+        kv_sure_add(v, i);
+        h_put(v, id, i);
+        return v->count;
+    }
     if(!v->built){
         if(kv_ensure_dead(v) != 0) return -1;
         store_float_norm(v, i, vec);
@@ -4560,7 +4835,7 @@ int64_t kci_vec_insert(KciVec *v, uint64_t id, const float *vec){
         return v->count;
     }
     if(ensure_graph_cap(v, i+1) != 0) return -1;  /* grows level/l0/lu/lock/dead */
-    store_float_norm(v, i, vec);                  /* vf[i] = unit(vec) */
+    store_float_norm_(v, i, vec);                 /* vf[i] = unit(vec); the exact search's tables: kv_sure_add below */
     { int tw=kv_tw_insert(v, id, i); if(tw<0) return -1; if(tw) return v->count; }
     sq_encode_row(v, v->vf+(size_t)i*v->dim, v->vq+(size_t)i*v->dim);
     v->vid[i] = id;
@@ -4571,6 +4846,7 @@ int64_t kci_vec_insert(KciVec *v, uint64_t id, const float *vec){
     if(lvl>0){ v->lu[i]=calloc((size_t)lvl*(v->M+1),sizeof(uint32_t)); if(!v->lu[i]) return -1; }
     v->count = i+1; v->gN = v->count;             /* node is now addressable */
     kv_ipl_add(v, i);
+    kv_sure_add(v, i);
     Scr s; scr_init(&s, v->gN, v->efc+16);
     if(!scr_ok(&s)){ scr_free(&s); return -1; }
     insert_node(v, i, &s);                        /* greedy connect into the live graph */
@@ -4584,7 +4860,7 @@ int64_t kci_vec_insert(KciVec *v, uint64_t id, const float *vec){
 /* Tombstone the vector with caller id. Returns 0 on success, -1 if not found (also when it was deleted already).
  * The node stays in the graph as a routing hop but is excluded from results. */
 int kci_vec_delete(KciVec *v, uint64_t id){
-    if(!v || (!v->built && !v->ivf) || KV_RO(v)) return -1;
+    if(!v || (!v->built && !v->ivf && !KV_FLAT(v)) || KV_RO(v)) return -1;
     if(v->tw && kv_tw_drop(v, id)) return 0;
     uint32_t idx = h_get(v, id);
     if(idx==KV_HEMPTY || idx>=v->count) return -1;
@@ -4630,61 +4906,158 @@ static int kv_ivf_recenter(KciVec *v, int c){
     return 0;
 }
 
-int kci_vec_forget(KciVec *v, uint64_t id){
-    if(!v || KV_RO(v)) return -1;
-    if(v->built || v->vf_mmap) return -2;
-    if(v->tw){
-        if(kv_tw_drop(v, id)) return 1;
-        uint32_t ix=h_get(v, id);
-        if(ix!=KV_HEMPTY && ix<v->count && !(v->dead && v->dead[ix]) && kv_tw_promote(v, id, ix)) return 1; }
-    if(v->ivf && (v->ivf->lr || (!v->vf && !v->ffn))) return -2;
-    uint8_t *aff = v->ivf ? calloc((size_t)v->ivf->nlist, 1) : NULL;
-    if(v->ivf && !aff) return -1;
-    int removed=0; size_t D=(size_t)v->dim;
-    for(uint32_t i=0;i<v->count;){
-        if(v->vid[i]!=id){ i++; continue; }
-        uint32_t last=v->count-1;
-        if(v->ivf){ struct KvIvf *f=v->ivf;
-            for(int c=0;c<f->nlist;c++){ KvList *L=&f->lists[c];
-                for(uint32_t j=0;j<L->n;j++){
-                    if(L->ids[j]==i){ L->ids[j]=UINT32_MAX; kv_block_clear(f, L->codes+(size_t)(j/32)*f->bb, j%32); aff[c]=1; }
-                    else if(L->ids[j]==last && last!=i) L->ids[j]=i; } } }
-        int was_dead = v->dead && v->dead[i];
-        kv_sure_drop(v);
-        if(last!=i){
-            memcpy(v->vq+(size_t)i*D, v->vq+(size_t)last*D, D);
-            if(v->vf) memcpy(v->vf+(size_t)i*D, v->vf+(size_t)last*D, D*sizeof(float));
-            v->vid[i]=v->vid[last];
-            if(v->dead) v->dead[i]=v->dead[last];
-        }
-        kv_wipe(v->vq+(size_t)last*D, D);
-        if(v->vf) kv_wipe(v->vf+(size_t)last*D, D*sizeof(float));
-        v->vid[last]=0;
-        if(v->dead) v->dead[last]=0;
-        if(was_dead && v->ndead) v->ndead--;
-        v->count--; removed++;                       /* row i now holds the former last row: test it again */
-    }
-    if(removed && v->hval && h_rebuild(v, v->hbits)!=0){ free(aff); return -1; }
-    if(removed && v->ivf){
-        struct KvIvf *f=v->ivf;
-        for(int c=0;c<f->nlist;c++) if(aff[c]) kv_ivf_recenter(v, c);
-        kv_wipe(f->c8, (size_t)(f->nlistp/16)*f->D4*64); free(f->c8); free(f->c8sum); f->c8=NULL; f->c8sum=NULL;
-        if(kv_ivf_derive(f, v->dim)!=0 || kv_ivf_far(v, f)!=0){ free(aff); return -1; }
-    }
-    free(aff);
-    return removed;
+#define KV_FG_POOL 256
+typedef struct { uint32_t *stamp, *via; Heap W; } KvFgScr;
+typedef struct { KciVec *v; const uint8_t *gone; KvFgScr z[64]; int next; } KvFgJob;
+static void kv_fg_run(void *a, size_t lo, size_t hi){   /* writes the lists of rows lo..hi-1 only, reads those and the leaving rows' (which nobody writes) */
+    KvFgJob *j=a; KciVec *v=j->v; const uint8_t *gone=j->gone; KvFgScr *z=&j->z[__atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED)];
+    uint32_t *stamp=z->stamp, *via=z->via, t=0; Heap *W=&z->W;
+    for(size_t r=lo;r<hi;r++){ const uint32_t i=(uint32_t)r; if(gone[i]) continue;
+        for(int l=0;l<=v->level[i];l++){
+            uint32_t *lk=g_links(v,i,l); int hit=0;
+            for(uint32_t e=1;e<=lk[0] && !hit;e++) hit=gone[lk[e]];
+            if(!hit) continue;
+            const int8_t *x=vrow(v,i); const int Mx = l==0 ? v->M0 : v->M;
+            uint32_t nv=0; W->n=0; t++; stamp[i]=t;
+            for(uint32_t e=1;e<=lk[0];e++){ uint32_t c=lk[e]; if(stamp[c]==t) continue; stamp[c]=t;
+                if(gone[c]){ if(nv<KV_FG_POOL) via[nv++]=c; } else hp_push(W, vdist(v,x,vrow(v,c)), c); }
+            for(uint32_t h=0;h<nv && W->n<KV_FG_POOL;h++){ const uint32_t *gk=g_links(v,via[h],l);
+                for(uint32_t e=1;e<=gk[0];e++){ uint32_t c=gk[e]; if(stamp[c]==t) continue; stamp[c]=t;
+                    if(gone[c]){ if(nv<KV_FG_POOL) via[nv++]=c; } else hp_push(W, vdist(v,x,vrow(v,c)), c); } }
+            uint32_t sel[512]; int ns = W->n ? select_neighbors(v, x, W, Mx, sel) : 0;
+            publish(lk, sel, ns);
+            for(int e=ns+1;e<=Mx;e++) lk[e]=0;      /* a shorter list leaves no old row number behind it */
+        } }
 }
+static int kv_forget_links(KciVec *v, const uint8_t *gone, uint32_t ngone){
+    const uint32_t n=v->count; int ok=1, T = ngone<256 || n<20000 ? 1 : default_threads(0); if(T>64) T=64;
+    KvFgJob *j=calloc(1, sizeof *j); if(!j) return -1;
+    j->v=v; j->gone=gone;
+    for(int t=0;t<T;t++){ KvFgScr *z=&j->z[t]; z->stamp=calloc(n, sizeof(uint32_t)); z->via=malloc(KV_FG_POOL*sizeof(uint32_t));
+        hp_init(&z->W, KV_FG_POOL+512, 1); ok &= z->stamp && z->via && z->W.a; }
+    if(ok) kv_par(n, T, kv_fg_run, j);
+    for(int t=0;t<T;t++){ free(j->z[t].stamp); free(j->z[t].via); free(j->z[t].W.a); }
+    free(j);
+    if(!ok) return -1;
+    if(gone[v->ep]){ uint32_t best=UINT32_MAX;
+        for(uint32_t i=0;i<n;i++) if(!gone[i] && (best==UINT32_MAX || v->level[i]>v->level[best])) best=i;
+        v->ep=best; v->maxlevel=v->level[best]; }
+    return 0;
+}
+
+static int kv_sure_c_cmp(const void *a, const void *b){ const uint32_t x=((const KvSureC*)a)->row, y=((const KvSureC*)b)->row; return x<y ? -1 : x>y; }
+static void kv_sure_moved(KciVec *v, const uint8_t *gone, const uint32_t *pos, uint32_t n, uint32_t m){
+    struct KvSure *u=v->sure; struct KvSureS *x=v->sures;
+    if((u && (u->n!=n || u->gs!=v->gs)) || (x && (x->n!=n || x->gs!=v->gs || m<4096u))){ kv_sure_drop(v); return; }
+    for(uint32_t i=m;i<n;i++){ const uint32_t to=pos[i]; if(gone[i]) continue;      /* a row past the new end: it filled a hole */
+        if(u) u->e[to]=u->e[i];
+        if(x){ x->eh[to]=x->eh[i]; x->t[to]=x->t[i]; memcpy(x->h+(size_t)to*x->m, x->h+(size_t)i*x->m, (size_t)x->m); } }
+    if(u){ uint32_t k=0;
+        for(uint32_t i=0;i<u->nc;i++) if(!gone[u->cl[i].row]){ u->cl[k]=u->cl[i]; u->cl[k].row=pos[u->cl[i].row]; k++; }
+        if(u->nc>k) kv_wipe(u->cl+k, sizeof(KvSureC)*(size_t)(u->nc-k));
+        u->nc=k; if(k>1) qsort(u->cl, k, sizeof(KvSureC), kv_sure_c_cmp);       /* looked up by halving */
+        kv_wipe(u->e+m, sizeof(float)*(size_t)(n-m)); u->n=m; }
+    if(x){ kv_wipe(x->eh+m, sizeof(float)*(size_t)(n-m)); kv_wipe(x->t+m, sizeof(float)*(size_t)(n-m));
+        kv_wipe(x->h+(size_t)m*x->m, (size_t)(n-m)*x->m); x->n=m; }
+}
+
+static int kv_drop_rows(KciVec *v, uint8_t *gone, uint32_t ngone){
+    const uint32_t n=v->count, m=n-ngone; const size_t D=(size_t)v->dim; const int flat=KV_FLAT(v);
+    if(!ngone) return 0;
+    if(m==0){                                        /* nothing stays: an empty index, ready for add() */
+        kv_ivf_free(v->ivf); v->ivf=NULL;
+        graph_free(v); free(v->ipl); v->ipl=NULL; v->nipl=v->capipl=0;
+        kv_vfree(v, v->vq, (size_t)v->cap*D); v->vq=NULL;
+        if(v->vf){ if(!kv_is_mm(v, v->vf)) kv_wipe(v->vf, (size_t)v->cap*D*sizeof(float)); vf_free(v); }
+        kv_wipe(v->vid, (size_t)v->cap*sizeof(uint64_t)); free(v->vid); v->vid=NULL;
+        if(v->tw){ m64_free(&v->tw->con); v->tw->con_ok=0; }
+        v->count=v->cap=0; v->building=1;
+        return 0; }
+    uint32_t *pos=malloc((size_t)n*sizeof(uint32_t)); uint8_t *aff = v->ivf ? calloc((size_t)v->ivf->nlist, 1) : NULL;
+    if(!pos || (v->ivf && !aff) || (v->built && kv_forget_links(v, gone, ngone)!=0)){ free(pos); free(aff); return -1; }
+    v->rowgen++; kv_ql_free(v->ql); v->ql=NULL; kv_vt_free(v->vt); v->vt=NULL; free(v->jg); v->jg=NULL;
+    if(v->qg){ kv_qg_free(v->qg); v->qg=NULL; }
+    for(uint32_t i=0;i<n;i++) pos[i]=i;
+    const size_t vb = v->vh && v->vhn==n ? KV_VH_RB(v) : 0;
+    uint32_t last=n;
+    for(uint32_t i=0;i<m;i++){ if(!gone[i]) continue;
+        do last--; while(gone[last]);                /* there is one: i < m leaves, so a row >= m stays */
+        memcpy(v->vq+(size_t)i*D, v->vq+(size_t)last*D, D);
+        if(v->vf) memcpy(v->vf+(size_t)i*D, v->vf+(size_t)last*D, D*sizeof(float));
+        if(vb) memcpy((char*)v->vh+(size_t)i*vb, (char*)v->vh+(size_t)last*vb, vb);
+        if(v->dead){ if(v->dead[i]) v->ndead--; v->dead[i]=v->dead[last]; v->dead[last]=0; }
+        v->vid[i]=v->vid[last]; pos[last]=i;
+        if(v->built){
+            kv_wipe(v->lu[i], v->lu[i] ? (size_t)v->level[i]*(v->M+1)*sizeof(uint32_t) : 0); free(v->lu[i]);
+            v->lu[i]=v->lu[last]; v->lu[last]=NULL; v->level[i]=v->level[last];
+            memcpy(g_l0(v,i), g_l0(v,last), (size_t)(v->M0+1)*sizeof(uint32_t)); } }
+    for(uint32_t i=m;i<n;i++){                       /* the tail: leaving rows that had no hole to fill, and moved ones */
+        if(v->dead && v->dead[i]){ v->ndead--; v->dead[i]=0; }
+        if(v->built){ kv_wipe(v->lu[i], v->lu[i] ? (size_t)v->level[i]*(v->M+1)*sizeof(uint32_t) : 0); free(v->lu[i]); v->lu[i]=NULL; v->level[i]=0; } }
+    kv_wipe(v->vq+(size_t)m*D, (size_t)ngone*D);
+    if(v->vf) kv_wipe(v->vf+(size_t)m*D, (size_t)ngone*D*sizeof(float));
+    if(vb){ kv_wipe((char*)v->vh+(size_t)m*vb, (size_t)ngone*vb); }
+    kv_wipe(v->vid+m, (size_t)ngone*sizeof(uint64_t));
+    if(v->built){
+        kv_wipe(g_l0(v,m), (size_t)ngone*(v->M0+1)*sizeof(uint32_t));
+        for(uint32_t i=0;i<m;i++) for(int l=0;l<=v->level[i];l++){ uint32_t *lk=g_links(v,i,l);
+            for(uint32_t e=1;e<=lk[0];e++) lk[e]=pos[lk[e]]; }
+        v->ep=pos[v->ep]; v->gN=m; }
+    if(v->ivf){ struct KvIvf *f=v->ivf;
+        for(int c=0;c<f->nlist;c++){ KvList *L=&f->lists[c];
+            for(uint32_t j=0;j<L->n;j++){ uint32_t r=L->ids[j];
+                if(r==UINT32_MAX || r>=n) continue;
+                if(gone[r]){ L->ids[j]=UINT32_MAX; kv_block_clear(f, L->codes+(size_t)(j/32)*f->bb, j%32); aff[c]=1; }
+                else L->ids[j]=pos[r]; } } }
+    kv_sure_moved(v, gone, pos, n, m);
+    free(pos);
+    v->count=m; if(flat) v->flatn=m;
+    /* kv_vh_free wipes and unmaps vhn rows: the buffer stays as long as it was made */
+    if(vb){ void *nh=kv_valloc(v, (size_t)m*vb); if(nh){ memcpy(nh, v->vh, (size_t)m*vb); kv_vfree(v, v->vh, (size_t)n*vb); v->vh=nh; v->vhn=m; } else kv_vh_free(v); }
+    if(v->tw){ m64_free(&v->tw->con); v->tw->con_ok=0; }
+    int rc = v->hval ? h_rebuild(v, v->hbits) : 0;
+    kv_ipl_make(v);
+    if(v->ivf){ struct KvIvf *f=v->ivf;
+        for(int c=0;c<f->nlist;c++) if(aff[c]){ kv_ivf_recenter(v, c); kv_list_squeeze(f, &f->lists[c]); }
+        f->nmax=0; for(int c=0;c<f->nlist;c++) if(f->lists[c].n>f->nmax) f->nmax=f->lists[c].n;
+        kv_wipe(f->c8, (size_t)(f->nlistp/16)*f->D4*64); free(f->c8); free(f->c8sum); f->c8=NULL; f->c8sum=NULL;
+        if(kv_ivf_derive(f, v->dim)!=0 || kv_ivf_far(v, f)!=0) rc=-1; }
+    free(aff);
+    if(v->built) v->unreached=repair_reach(v);       /* every row that stays must be findable */
+    return rc;
+}
+
+int kci_vec_forget_many(KciVec *v, const uint64_t *ids, size_t nids){
+    if(!v || KV_RO(v) || (nids && !ids)) return -1;
+    if(v->vf_mmap) return -2;
+    if(v->ivf && (v->ivf->lr || (!v->vf && !v->ffn))) return -2;
+    KvM64 want; memset(&want, 0, sizeof want);
+    uint32_t removed=0, ngone=0; uint8_t *gone=calloc(v->count ? v->count : 1, 1);
+    if(!gone) return -1;
+    for(size_t j=0;j<nids;j++) if(m64_put(&want, ids[j], 1)!=0){ m64_free(&want); free(gone); return -1; }
+    if(v->tw) for(size_t j=0;j<nids;j++){
+        if(kv_tw_drop(v, ids[j])){ removed++; continue; }
+        uint32_t ix=h_get(v, ids[j]);
+        if(ix!=KV_HEMPTY && ix<v->count && v->vid[ix]==ids[j] && !(v->dead && v->dead[ix]) && kv_tw_promote(v, ids[j], ix)) removed++; }
+    if(nids) for(uint32_t i=0;i<v->count;i++) if(m64_get(&want, v->vid[i], NULL)){ gone[i]=1; ngone++; }
+    m64_free(&want);
+    int rc=kv_drop_rows(v, gone, ngone);
+    free(gone);
+    return rc!=0 ? -1 : (int)(removed+ngone);
+}
+int kci_vec_forget(KciVec *v, uint64_t id){ return kci_vec_forget_many(v, &id, 1); }
 
 /* Rebuild the graph over only the live (non-tombstoned) vectors, reclaiming
  * tombstoned slots. Returns the new live count. Requires retained floats. */
 uint32_t kci_vec_compact(KciVec *v){
     if(v){ v->rowgen++; kv_ql_free(v->ql); v->ql=NULL; kv_vt_free(v->vt); v->vt=NULL; free(v->jg); v->jg=NULL; }
-    if(!v || (!v->built && !v->ivf)) return 0;
+    if(!v || (!v->built && !v->ivf && !KV_FLAT(v))) return 0;
     if(KV_RO(v)) return v->count;
     if(v->ndead==0) return v->count;
     if(!v->keepf || !v->vf) return v->count;      /* cannot rebuild without floats */
     uint32_t live=0; for(uint32_t i=0;i<v->count;i++) if(!v->dead[i]) live++;
-    if(live==0) return 0;
+    if(live==0){ uint8_t *all=malloc(v->count); if(!all) return 0; memset(all, 1, v->count); kv_drop_rows(v, all, v->count); free(all); return 0; }
+    if(KV_FLAT(v)){ uint8_t *g=malloc(v->count); if(g){ memcpy(g, v->dead, v->count); kv_drop_rows(v, g, v->count-live); free(g); } return v->count; }
     float    *nf = malloc((size_t)live*v->dim*sizeof(float));
     uint64_t *nid= malloc((size_t)live*sizeof(uint64_t));
     if(!nf||!nid){ free(nf); free(nid); return v->count; }
@@ -4692,7 +5065,7 @@ uint32_t kci_vec_compact(KciVec *v){
     for(uint32_t i=0;i<v->count;i++) if(!v->dead[i]){
         memcpy(nf+(size_t)j*v->dim, v->vf+(size_t)i*v->dim, (size_t)v->dim*sizeof(float));
         nid[j]=v->vid[i]; j++; }
-    int had_graph=v->built, nl=v->ivf? v->ivf->nlist : 0;
+    int had_graph=v->built, nl=v->ivf? v->ivf->nlist : 0, ssm=v->sures ? v->sures->m : 0;
     kv_ivf_free(v->ivf); v->ivf=NULL;
     graph_free(v);                                 /* frees level/l0/lu/lock/dead/hash */
     v->built=0; v->gcap=0;
@@ -4711,6 +5084,7 @@ uint32_t kci_vec_compact(KciVec *v){
     double secs;
     if(had_graph) kci_vec_build(v, 0, &secs);
     if(nl) kci_vec_build_ivf(v, nl, 0);
+    if(ssm) (void)kv_exact_short_(v, ssm, 0, 0.0f, NULL);
     return v->count + (v->tw ? (uint32_t)v->tw->ntw : 0);
 }
 
@@ -4859,6 +5233,8 @@ int kci_vec_save_ex(KciVec *v, const char *path, const uint8_t *key, int keylen,
     if(!v || kv_l2_fin(v)!=0 || (v->so && (!v->vh || !v->qg || v->vf || v->dedup || v->tw))) return -1;
     int nofloat = (sflags & KCI_VEC_SAVE_NO_FLOAT) && v->vf && !v->vf_mmap;
     int rawkey = (sflags & KCI_VEC_SAVE_RAW_KEY) != 0;
+    const int wfl = KV_FLAT(v);
+    if(wfl && (nofloat || !v->vf || !v->dead || v->dedup)) return -1;
     if(rawkey && (!key || keylen != 32)) return -1;
     KvIO io; memset(&io,0,sizeof io);
     uint8_t salt[16];
@@ -4879,7 +5255,7 @@ int kci_vec_save_ex(KciVec *v, const char *path, const uint8_t *key, int keylen,
     if(!f) return -1;
     const int wqg = v->built && v->qg && v->qg->n==v->count && v->count>0, wvh = v->built && v->vh && v->vhn==v->count && v->count>0;
     const int wtw = v->dedup || (v->tw && v->tw->ntw);
-    const int wss = v->sures && v->built && v->gN==v->count && v->vf && !nofloat && v->sures->n==v->count && v->sures->gs==v->gs && v->count>=4096u;
+    const int wss = v->sures && KV_ROWS_OK(v) && v->vf && !nofloat && v->sures->n==v->count && v->sures->gs==v->gs && v->count>=4096u;
     uint32_t flags = (io.kind?KV_FLAG_ENC:0) | (v->built?KV_FLAG_GRAPH:0) | (v->vf && !nofloat?KV_FLAG_FLOAT:0) | (v->ivf?KV_FLAG_IVF:0)
                    | (nofloat?KV_FLAG_FLOAT_EXT:0) | (rawkey && io.kind?KV_FLAG_RAWKEY:0) | (wqg || wvh ? KV_FLAG_QG : 0) | (wss ? KV_FLAG_SS : 0);
     if(v->l2==2 && v->ipcut>0 && v->ipcut<256 && v->built) flags |= (uint32_t)v->ipcut<<8;
@@ -4890,6 +5266,7 @@ int kci_vec_save_ex(KciVec *v, const char *path, const uint8_t *key, int keylen,
     { char m8[8]; memcpy(m8, v->l2==2 ? (io.kind?KCIVEC_MAGIC9:KCIVEC_MAGIC8) : KV_L2C(v) ? (io.kind?KCIVEC_MAGICB:KCIVEC_MAGICA) : v->l2 ? (io.kind?KCIVEC_MAGIC7:KCIVEC_MAGIC6) : (io.kind?KCIVEC_MAGIC5:KCIVEC_MAGIC), 8);
       if(wtw){ m8[4]='T'; m8[5]='W'; }
       if(v->so){ m8[4]='S'; m8[5]='O'; }
+      if(wfl){ m8[4]='F'; m8[5]='L'; }
       ok &= kv_wraw(f, m8, 8, &io)==0; }
     ok &= kv_wraw(f, hdr, sizeof(hdr), &io)==0;
     if(v->l2){ uint32_t lh[6]={ (uint32_t)v->udim }; float p5[5]={ v->l2s, v->l2lam, v->l2ab, v->l2M2, v->l2me };
@@ -4904,6 +5281,7 @@ int kci_vec_save_ex(KciVec *v, const char *path, const uint8_t *key, int keylen,
     ok &= enc_fwrite(f, v->vid, (size_t)v->count*sizeof(uint64_t), &io)==0;
     if(!v->so) ok &= enc_fwrite(f, v->vq,  (size_t)v->count*v->dim, &io)==0;
     if(v->vf && !nofloat) ok &= enc_fwrite(f, v->vf, (size_t)v->count*v->dim*sizeof(float), &io)==0;
+    if(wfl) ok &= enc_fwrite(f, v->dead, v->count, &io)==0;
     if(v->built){
         ok &= enc_fwrite(f, v->level, v->count, &io)==0;
         if(!v->so) ok &= enc_fwrite(f, v->l0, (size_t)v->count*(v->M0+1)*sizeof(uint32_t), &io)==0;
@@ -4977,7 +5355,8 @@ static KciVec *kv_load(FILE *f, const uint8_t *key, int keylen, KvIO *io, int lf
     if(fread(magic,8,1,f)!=1) return NULL;
     int twf = magic[4]=='T' && magic[5]=='W';
     const int sof = magic[4]=='S' && magic[5]=='O';
-    if(twf || sof){ magic[4]='E'; magic[5]='C'; }
+    const int flf = magic[4]=='F' && magic[5]=='L';
+    if(twf || sof || flf){ magic[4]='E'; magic[5]='C'; }
     int l2 = memcmp(magic,KCIVEC_MAGIC6,8)==0 || memcmp(magic,KCIVEC_MAGIC7,8)==0;
     if(memcmp(magic,KCIVEC_MAGIC8,8)==0 || memcmp(magic,KCIVEC_MAGIC9,8)==0) l2=2;
     const int l2c = memcmp(magic,KCIVEC_MAGICA,8)==0 || memcmp(magic,KCIVEC_MAGICB,8)==0;
@@ -4995,6 +5374,7 @@ static KciVec *kv_load(FILE *f, const uint8_t *key, int keylen, KvIO *io, int lf
     if(dim<=0 || dim>(1<<16) || M<2 || M>4096 || count>(1u<<30)) return NULL;
     { struct stat st; if(fstat(fileno(f),&st)==0 && S_ISREG(st.st_mode) && (uint64_t)count*((sof ? 0 : (uint64_t)dim)+8) > (uint64_t)st.st_size) return NULL; }
     if(sof && (flags & (KV_FLAG_GRAPH|KV_FLAG_QG|KV_FLAG_FLOAT|KV_FLAG_IVF|KV_FLAG_FLOAT_EXT|KV_FLAG_SS))!=(KV_FLAG_GRAPH|KV_FLAG_QG)) return NULL;
+    if(flf && ((flags & (KV_FLAG_GRAPH|KV_FLAG_QG|KV_FLAG_FLOAT|KV_FLAG_IVF|KV_FLAG_FLOAT_EXT))!=KV_FLAG_FLOAT || !isfinite(gs) || !(gs>0) || count==0)) return NULL;
     int udim=0; float p5[5]={0};
     if(l2){ uint32_t lh[6];
         if(fread(lh,sizeof lh,1,f)!=1) return NULL;
@@ -5052,6 +5432,14 @@ static KciVec *kv_load(FILE *f, const uint8_t *key, int keylen, KvIO *io, int lf
         kv_zero_lazy(v->vf, (size_t)v->cap*dim*sizeof(float));
     }
     v->count=count; v->gs=gs; v->def_ef=(int)((flags>>16)&0x7fff); v->def_rr=(int)(flags>>31);
+    if(flf && ok){
+        ok = kv_ensure_dead(v)==0;
+        if(ok) memset(v->dead, 0, v->gcap);
+        ok = ok && enc_fread(f, v->dead, count, io)==0;
+        for(uint32_t i=0; ok && i<count; i++){ if(v->dead[i]>1) ok=0; v->ndead += v->dead[i]; }
+        uint32_t bits=1; while((1u<<bits) < count*2u) bits++;
+        ok = ok && h_rebuild(v, bits)==0;
+        if(ok) v->flatn=count; }
     if(flags & KV_FLAG_GRAPH){
         v->gN=count;
         v->level=calloc(count,1);
@@ -5106,6 +5494,7 @@ static KciVec *kv_load(FILE *f, const uint8_t *key, int keylen, KvIO *io, int lf
                 ok = L->U && L->usum && enc_fread(f, L->U, (size_t)(iv->lr/16)*iv->LD4*64, io)==0
                   && enc_fread(f, L->usum, (size_t)iv->lr*sizeof(int32_t), io)==0 && enc_fread(f, sc2, sizeof sc2, io)==0;
                 L->uscale=sc2[0]; L->cscale=sc2[1]; if(!(L->uscale>0) || !(L->cscale>0)) ok=0; } }
+        if(ok) for(int c=0;c<iv->nlist;c++) kv_list_squeeze(iv, &iv->lists[c]);
         if(ok){ iv->nmax=0; for(int c=0;c<iv->nlist;c++) if(iv->lists[c].n>iv->nmax) iv->nmax=iv->lists[c].n; }
         ok = ok && kv_ivf_derive(iv, dim)==0;
         if(ok) kv_ivf_pack(iv);                     /* side by side, as after a build (failure: lists stay as read) */
@@ -5175,7 +5564,7 @@ static KciVec *kv_load(FILE *f, const uint8_t *key, int keylen, KvIO *io, int lf
     }
     if(ok && (flags & KV_FLAG_SS)){
         uint32_t s4[4]; float sf[4]; struct KvSureS *x=NULL;
-        ok = (flags & KV_FLAG_GRAPH) && (flags & KV_FLAG_FLOAT) && count>=4096u
+        ok = ((flags & KV_FLAG_GRAPH) || flf) && (flags & KV_FLAG_FLOAT) && count>=4096u
           && enc_fread(f, s4, sizeof s4, io)==0 && enc_fread(f, sf, sizeof sf, io)==0
           && s4[0]==KV_SS_SEC && s4[3]==0 && s4[1]>=8 && s4[1]<=(uint32_t)dim/2 && s4[1]<=1024 && s4[2]==count
           && gs>0 && sf[0]==gs && isfinite(sf[1]) && sf[1]>0 && isfinite(sf[2]) && sf[2]>=0;
@@ -5183,7 +5572,7 @@ static KciVec *kv_load(FILE *f, const uint8_t *key, int keylen, KvIO *io, int lf
         if(ok){ const size_t n=count, D=(size_t)dim, m=(size_t)s4[1];
             x=calloc(1, sizeof *x); ok = x!=NULL;
             if(ok){ x->m=(int)m; x->n=count; x->gs=sf[0]; x->g2=sf[1]; x->hhat=sf[2];
-                x->mu=malloc(D*sizeof(float)); x->B=malloc(m*D*sizeof(float)); x->eh=malloc(n*sizeof(float)); x->t=malloc(n*sizeof(float)); x->h=malloc(n*m);
+                x->mu=malloc(D*sizeof(float)); x->B=malloc(m*D*sizeof(float)); x->eh=kv_big_alloc(n*sizeof(float)); x->t=kv_big_alloc(n*sizeof(float)); x->h=kv_big_alloc(n*m);
                 ok = x->mu && x->B && x->eh && x->t && x->h
                   && enc_fread(f, x->mu, D*sizeof(float), io)==0 && enc_fread(f, x->B, m*D*sizeof(float), io)==0
                   && enc_fread(f, x->eh, n*sizeof(float), io)==0 && enc_fread(f, x->t, n*sizeof(float), io)==0
@@ -5227,7 +5616,7 @@ typedef struct {
 } KvImgG;
 
 int kci_vec_image_save(const KciVec *v, const char *path){
-    if(!v || !path || v->vf_mmap || v->so) return -1;
+    if(!v || !path || v->vf_mmap || v->so || KV_FLAT(v)) return -1;
     if(v->tw && v->tw->ntw) return -1;
     if(v->l2 && !v->l2fin) return -1;
     const struct KvIvf *f = v->ivf;
@@ -5515,6 +5904,7 @@ KciVec *kci_vec_thaw(const KciVec *a){
                 if(f->lr){ L->U=malloc(ub); L->usum=malloc((size_t)f->lr*sizeof(int32_t)); ok = L->U && L->usum;
                     if(ok){ memcpy(L->U, S->U, ub); memcpy(L->usum, S->usum, (size_t)f->lr*sizeof(int32_t)); L->uscale=S->uscale; L->cscale=S->cscale; } } }
             free(cnt);
+            if(ok) for(int c=0;c<f->nlist;c++) kv_list_squeeze(f, &f->lists[c]);
             if(ok){ f->nmax=s->nmax; ok = kv_ivf_derive(f, (int)D)==0 && kv_ivf_far(v, f)==0; }
             if(ok){ v->ivf=f; v->ivf_dp=f->dp; v->ivf_avqt=f->avqt; } else kv_ivf_free(f);
         }
@@ -6066,7 +6456,7 @@ static int kv_dup_cmp_row(const void *a, const void *b){
     int c=memcmp(kv_dup_rows+(size_t)x*kv_dup_dim, kv_dup_rows+(size_t)y*kv_dup_dim, (size_t)kv_dup_dim);
     return c ? c : (x<y ? -1 : x>y); }
 int kci_vec_dup_stats(const KciVec *v, uint64_t out[8]){
-    if(!v || !out || !v->vq || (!v->built && !v->ivf)) return -1;
+    if(!v || !out || !v->vq || (!v->built && !v->ivf && !KV_FLAT(v))) return -1;
     for(int j=0;j<8;j++) out[j]=0;
     uint32_t N=v->count, n=0; int dim=v->dim;
     KvDupKey *k=(KvDupKey*)malloc(sizeof(KvDupKey)*((size_t)N+1)); if(!k) return -1;
@@ -6094,11 +6484,11 @@ int kci_vec_dup_stats(const KciVec *v, uint64_t out[8]){
     return 0;
 }
 int kci_vec_dim(const KciVec *v){ return v ? (v->l2 ? v->udim : v->dim) : 0; }
-int kci_vec_is_built(const KciVec *v){ return v?v->built:0; }
+int kci_vec_is_built(const KciVec *v){ return !v ? 0 : v->built ? v->built : KV_FLAT(v) ? 2 : 0; }
 int kci_vec_has_floats(const KciVec *v){ return v && v->keepf && v->vf ? 1 : 0; }
 int kci_vec_has_halves(const KciVec *v){ return v && v->vh ? (v->sh ? 3 : v->vhb ? 2 : 1) : 0; }
 int kci_vec_exact_by_proof(const KciVec *v){
-    return v && !v->so && v->keepf && v->vf && v->vq && kv_sure_on && v->built && v->gN==v->count && v->gs>0 && v->count>=4096u ? 1 : 0; }
+    return v && !v->so && v->keepf && v->vf && v->vq && kv_sure_on && KV_ROWS_OK(v) && v->gs>0 && v->count>=4096u ? 1 : 0; }
 
 int kci_vec_exact_short_m(const KciVec *v){
     return v && v->sures && v->sures->n==v->count && v->sures->gs==v->gs && kci_vec_exact_by_proof(v) ? v->sures->m : 0; }
@@ -6143,6 +6533,10 @@ int kci_vec_search_exact_filtered(KciVec *v, const float *query, int k, int thre
 int kci_vec_filter_id_bits(uint64_t id, void *ctx){
     const KciVecIdBits *b=(const KciVecIdBits*)ctx;
     return b && id < b->nbits && ((b->bits[id>>6] >> (id&63)) & 1); }
+int kci_vec_filter_id_list(uint64_t id, void *ctx){
+    const KciVecIdList *l=(const KciVecIdList*)ctx; uint64_t lo=0, hi=l ? l->n : 0;
+    while(lo<hi){ const uint64_t m=lo+(hi-lo)/2; if(l->ids[m]<id) lo=m+1; else hi=m; }
+    return l && lo<l->n && l->ids[lo]==id; }
 
 int kci_vec_default_ef(const KciVec *v){ return v ? v->def_ef : 0; }
 int kci_vec_ip_long_rows(const KciVec *v){ return v && v->ipl ? (int)v->nipl : 0; }

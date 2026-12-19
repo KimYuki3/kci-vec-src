@@ -171,7 +171,8 @@ print(len(ix2), ix2.search("在宅勤務は何日まで", k=1)[0].text)
 | `set_fields(id, fields)` | 1 件の情報を付け替える |
 | `ids()` | 入っている文章の番号の一覧 |
 | `get(id)` | 番号から 1 件を取り出す: `(文章, 情報)` |
-| `delete(id)` | 1 件消す。あれば `True` |
+| `delete(id)` | 1 件消す。あれば `True`。ベクトルと単語の重みは、消した印が付いたまま `save` の中身に残る |
+| `forget(ids)` | 1 件か一覧を完全に消す。次の `save` のあと、フォルダには何も残らない。あった件数を返す。番号なしで呼ぶと、前に `delete` した分を片付ける。前に保存したフォルダには残っている |
 | `build()` | 探せる形にする。`search` が最初に自分で呼ぶので、待つ時を自分で選びたいときだけ呼ぶ |
 | `search(query, k=5, filter=None, where=None, rerank=None, select=None, ...)` | 上の説明のとおり。`filter` は、探してよい番号の集まりか、番号 → 真偽の関数。`where` は付けた情報への条件 |
 | `search_within(query, score, filter=None, where=None, limit=None, band=0.1, min_score=None)` | (0.2.37) `score` 以上に似た文章を全部、近い順に。取りこぼしなし。`score="auto"` は点の並びから線を決める。上の節を見てください |
@@ -338,7 +339,10 @@ hits = v.search(query, k=10, filter=lambda i: i % 2 == 0) # id -> bool の関数
 v.insert(5000, embeddings[0])   # 作った索引に足す (rerank > 0 が必要)
 v.delete(5000)                  # 以後、結果に出なくなる。あれば True
 v.compact()                     # 生きているベクトルだけで作り直し、場所を空ける
+v.forget([7, 8])                # 完全に消す。あった件数を返す
 ```
+
+`delete` は結果に出なくするだけで、ベクトルは `compact` までメモリにも、そのあと保存するファイルにも残ります。`forget` ならどちらにも残りません。たくさん消すときは 1 回にまとめて渡してください。`build_qg()` を使っている場合は、あとで呼び直します。前に保存したファイルには残っているので、保存し直して古いものは消してください。
 
 書き換えは「`delete` してから `insert`」です。大量に足すときは、`insert` を繰り返すより、`add_many` してから作り直すほうが速いです。作った索引に `add` / `add_many` したあとは、次の `search` か `delete` が先に作り直します (警告が出ます)。ない番号や、消したことのある番号の `delete` は `False` です。
 
@@ -489,7 +493,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 
 何も指定しない `search` は、取りこぼしをしません (0.2.23 から、索引の大きさに関係なく。0.2.22 までは「件数 × 次元」が 1,000 万以下のときだけでした)。索引が作ってあり、float のベクトルを持っていれば、答えは正確な上位 `k` 件です (`ef`・`nprobe`・`rerank_n` は使われません)。`filter` をつけたときは、通る番号のベクトルの中での正確な上位 `k` 件です。そのぶん時間が掛かり、時間は件数に比例して増えます。8 コアのノート PC で、1,024 次元 20 万件なら 1 問およそ 3 ミリ秒、300 万件ならおよそ 34 ミリ秒でした (グラフは 0.5 ミリ秒と 4.6 ミリ秒で、本当の上位のいくつかを取りこぼします)。速さを選ぶには: `method="graph"` / `"lists"` で索引の探し方になります。`v.exact_cells = 0` で常に索引の探し方、`v.exact_cells = 10_000_000` で 0.2.22 と同じ動きです。「件数 × 次元」が 4,000 万を超える索引では、正確な答えに全コアを使います (`v.exact_threads` で数を決められます)。また、その大きさでは、`ef`・`nprobe`・`rerank_n` を渡したとき、`choose_method()` を呼んだあとは、索引の探し方で答えます。区分け方式や量子化グラフを作っただけでは答え方は変わりません (0.2.27 から。それまでは、`build_lists()` のあとの `search()` がその大きさで区分け方式で探し、行を取りこぼすことがありました) (0.2.24 から、関数で渡した `filter` も正確に答えます。関数は、外せないベクトルについてだけ呼ばれます)。`half_floats()` の索引も、16 ビットの写しで同じように答えます。float を持たない索引 (`rerank=0`) は、「件数 × 次元」が 1,000 万以下なら入っている 1 バイトの行すべてと比べ、それを超えるとグラフで探します。どちらも正確ではありません (`search_exact` は 1 回だけ警告します)。cosine の索引では、すべて 0 の質問を断ります (`ValueError`。向きがないため)。
 
-文章の埋め込みのようなベクトルでは、`build` が、正確な答えを速くするためのデータを用意します (メモリは 1 件あたり `m` + 8 バイト増える。`m` = 次元 / 4)。先にデータが向いているかを測り、向いていなければ何も作りません。`save` はそのデータをファイルに書き、`load` は、それを持たないファイルに対して作ります (読み込みが数秒延びることがあります。`load(..., exact_short=0)` で作りません)。`build` の前に `v.auto_exact_short = 0` とすると作りません。`exact_short()` で自分で作ることもできます。
+文章の埋め込みのようなベクトルでは、`build` が、正確な答えを速くするためのデータを用意します (メモリは 1 件あたり `m` + 8 バイト増える。`m` は次元の 3/8 まで)。先にどれだけ役に立つかを測って `m` を決め、役に立たないときと小さい索引では何も作りません。`save` はそのデータをファイルに書き、`load` は、それを持たないファイルに対して作ります (読み込みが数秒延びることがあります。`load(..., exact_short=0)` で作りません)。`build` の前に `v.auto_exact_short = 0` とすると作りません。`exact_short()` で自分で作ることもできます。
 
 索引の探し方は、自分に要る探す幅を測ります (0.2.19 から。`build` が測るのは「件数 × 次元」が 4,000 万を超える索引)。`build` の最後に、入っているベクトルの一部を質問にして総当たりの答えと比べ、`ef` 200 / 400 / 800 / 1600 / 3200 のうち、本当の上位 10 件の 98 % を見つけられる一番狭い幅を `search` の既定にします (どれも届かなければ一番広い幅)。正確に比べ直す候補の数も、200 件で足りないときは一緒に決めます。そのため、何も指定しない `search` は、幅が要るデータでは広く (遅く) なり、要らないデータでは変わりません。結果は `save` / `load` で保たれます。一番広い設定でも 97 % に届かないとき、グラフの検索でたどり着けない行が残ったときは、`build` が警告を出します。測るのに使うのは入っているベクトルです。質問がそれと違う種類のとき (画像のベクトルを文章で探す、内積のデータの多く) は、質問をいくつか `calibrate(queries=...)` に渡してください。自分で渡した `ef` や `rerank_n` は、そのまま使われます。`build` の前に `v.auto_ef = False` とすると、測りません。
 | `metric` | `"cosine"`、`"l2"`、`"ip"` (内積) |
@@ -509,7 +513,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 
 | 関数 | |
 |---|---|
-| `build(threads=0, fast=False)` | グラフを作る。0 = 全コア。かかった秒数を返す。区分け方式を作ってあると消えるので、両方使うなら**グラフを先に**作る。`fast=True` は、作る時間を優先した作り方 |
+| `build(threads=0, fast=False, graph=True)` | グラフを作る。0 = 全コア。かかった秒数を返す。区分け方式を作ってあると消えるので、両方使うなら**グラフを先に**作る。`fast=True` は、作る時間を優先した作り方。`graph=False` は、グラフを作らず、正確な答えに要るものだけを用意する。作る時間がずっと短く、何も指定しない `search` の答えは同じ。`insert`・`delete`・`forget`・`compact`・`save`・`load` は普通に使える。グラフを使うもの (`method='graph'`、`build_qg`、`calibrate`、`save_image`) は、普通の `build()` をするまで断る。この版より前の版は、この索引を保存したファイルを読まずに断る |
 | `build_qg(dims_per_code=1, threads=0, code_dims=0, gate_dims=0, residual=False)` | 量子化グラフを作る (`build` か `load` のあと)。`dims_per_code` は 1 = 細かい、2 = 大きさが半分。使うバイト数を返す。残りの 3 つは、次元の高いデータで索引を小さくするための設定 (下を参照) |
 | `build_lists(nlist=0, soar=0.0, threads=0, nprobe=None, ...)` | 区分け方式を作る。`nlist` 0 = 自動。`soar` 1.5 で、各ベクトルを 2 つ目のかたまりにも入れる。`nprobe` は探すときの既定値で、ここで渡すと `search()` は区分け方式で探す。何も渡さなければ、`search()` は取りこぼしのない答え (全行と比べる。大きな表では遅い)。区分け方式で探す (速いが、行を取りこぼすことがある) には、ここか `search()` に `nprobe` を渡すか、`choose_method()` を呼ぶ。残りの引数は 0 = 自動 |
 
@@ -548,7 +552,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | `search_exact(query, k=10, threads=0, filter=None)` | 正確な答えを出す (取りこぼしなし)。recall の確かめや、取りこぼしが許されないときに。出せない索引では `RuntimeError` |
 | `score_exact(query, vectors)` | (0.2.25) 索引に入っていないベクトルに、`search_exact` が付けるはずの点数を付ける。索引の中にあるベクトルを渡すと、`search_exact` が返す点数とまったく同じになる。ほかに置いてあるベクトルを答えに合わせるときに。float を残した索引で使える |
 | `knn_graph(k=10, exact=None, ef=None, threads=0)` | (0.2.26) 入っている全部の番号について、近い `k` 個を出す。`(ids, neighbours, scores)` の配列を返す。行列をそのまま渡すなら `kci_vec.neighbors.knn_graph(X, k=15)` |
-| `exact_short(m=0, threads=0)` | 正確な答えを速くするデータを自分で作る (上の説明)。0 から 1 の数を返す。0.8 くらいから上なら、そのデータに向いている。`exact_short(-1)` で捨てる。持っているかどうかは `exact_short_m` で分かる (0 = 持っていない) |
+| `exact_short(m=0, threads=0)` | 正確な答えを速くするデータを自分で作る (上の説明)。0 から 1 の数を返す。0.8 くらいから上なら、そのデータに向いている。`exact_short(-1)` で捨てる。`m` が 0 なら次元 / 4。持っている `m` は `exact_short_m` で分かる (0 = 持っていない) |
 
 ### 変える・保存する・そのほか
 
@@ -557,6 +561,7 @@ p = KciVec(dim=384, rerank=400, metric="ip")     # 点数は内積。大きい�
 | `insert(id, vec)` | 作った索引に足す。`rerank` が無いと `RuntimeError` |
 | `delete(id)` | その番号があれば `True`。ない番号、消したことのある番号は `False` |
 | `compact()` | 生きているベクトルだけで作り直す。その件数を返す |
+| `forget(ids)` | 番号 1 つか一覧を、メモリからも、このあと保存するファイルからも消す。作り直しはしない。あった件数を返す |
 | `save(path, key=None)` / `KciVec.load(path, key=None, rerank=100)` | 2 節を参照 |
 | `save_image(path)` / `KciVec.attach(path, rerank=100)` | 2 節を参照 |
 | `shrink()`、`half_floats()`、`byte_floats()`、`search_only()`、`float_mmap(path)` | 2 節「メモリを小さくする」を参照 |
@@ -673,7 +678,7 @@ kci_vec_free(v);
 | 分類 | 関数 |
 |---|---|
 | 作る・足す | `kci_vec_new`、`kci_vec_new_l2`、`kci_vec_new_ip`、`kci_vec_free`、`kci_vec_reserve`、`kci_vec_add`、`kci_vec_add_i8`、`kci_vec_keep_float`、`kci_vec_set_params`、`kci_vec_set_dedup`、`kci_vec_set_ip_centre` |
-| グラフ | `kci_vec_build`、`kci_vec_build_fast`、`kci_vec_search` (たまに探すとき)、`kci_vec_searcher_new` / `_free`、`kci_vec_search_r`、`kci_vec_search_rerank`、`kci_vec_search_filtered`、`kci_vec_searcher_set_eps`、`kci_vec_searcher_set_unique` |
+| グラフ | `kci_vec_build`、`kci_vec_build_fast`、`kci_vec_build_exact` (グラフなし。`kci_vec_search_exact` だけ使うとき)、`kci_vec_search` (たまに探すとき)、`kci_vec_searcher_new` / `_free`、`kci_vec_search_r`、`kci_vec_search_rerank`、`kci_vec_search_filtered`、`kci_vec_searcher_set_eps`、`kci_vec_searcher_set_unique` |
 | 量子化グラフ | `kci_vec_build_qg`、`kci_vec_build_qg_ex`、`kci_vec_build_qg_gate`、`kci_vec_build_qg_res`、`kci_vec_qg_bytes`、`kci_vec_searcher_set_qg`、`kci_vec_searcher_set_qg_exact`、`kci_vec_searcher_set_qg_slack`、`kci_vec_searcher_set_qg_stop`、`kci_vec_searcher_set_rerank_band` |
 | 区分け方式 | `kci_vec_build_ivf`、`kci_vec_build_ivf_ex`、`kci_vec_build_ivf_p` (すべての設定)、`kci_vec_set_ivf_codes`、`kci_vec_set_ivf_training`、`kci_vec_search_ivf`、`kci_vec_search_ivf_filtered`、`kci_vec_searcher_set_probe_gap`、`kci_vec_searcher_set_rerank_int8` |
 | 正確な答え | `kci_vec_search_exact`、`kci_vec_search_exact_filtered`、`kci_vec_score_exact` (0.2.25)、`kci_vec_filter_id_bits`、`kci_vec_set_exact` / `kci_vec_get_exact` (on にすると `kci_vec_search`・`_search_r`・`_search_rerank`・`_search_filtered`、0.2.24 からは `_search_ivf`・`_search_ivf_filtered`・`_search_learned`・`_search_voted`・`_search_voted_short` も正確な答えを返す。off (既定) は索引の探し方)、`kci_vec_exact_by_proof`、`kci_vec_exact_short`、`kci_vec_exact_short_if`、`kci_vec_exact_short_m` |

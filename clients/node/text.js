@@ -141,7 +141,8 @@ module.exports = (KciVec, lib, keyBytes) => class TextIndex {
     return d === undefined ? null : { text: this.#texts.get(d) ?? '', fields: { ...(this.#fields.get(d) || {}) } };
   }
 
-  #ready() { if (this.#vec && !this.#vec.isBuilt) this.#vec.build(); }
+  // no graph: every search here asks for the exact answer, so the graph was made and never used
+  #ready() { if (this.#vec && !this.#vec.isBuilt) this.#vec.build({ graph: false }); }
 
   async #vectors(texts, isQuery, what) {
     const vs = await this.#embed(texts, isQuery);
@@ -258,6 +259,25 @@ module.exports = (KciVec, lib, keyBytes) => class TextIndex {
     this.#drop(d);
     this.#num.delete(id); this.#name.delete(d); this.#texts.delete(d); this.#fields.delete(d);
     return true;
+  }
+
+  /**
+   * Take texts out for good: one id or a list. Returns how many were there. delete() only marks the
+   * vectors: they stay in memory and in the folder a later save() writes. After forget() and save() the folder holds
+   * nothing of them. What was deleted earlier goes too, so forget() without ids cleans up after delete(). A folder
+   * saved before still holds them.
+   */
+  forget(ids = []) {
+    const list = new Set(typeof ids === 'string' ? [ids] : ids);
+    for (const id of list) if (typeof id !== 'string') throw new TypeError(`forget: an id must be a string, not ${show(id)}`);
+    let n = 0;
+    for (const id of list) if (this.delete(id)) n++;
+    if (!this.#vec) return n;
+    if (!this.#num.size) { this.#vec.close(); this.#vec = null; return n; }
+    const gone = [];
+    for (let row = 0; row < this.#rowNext; row++) if (!this.#rows.has(row)) gone.push(row);
+    if (gone.length) { this.#ready(); this.#vec.forget(gone); }
+    return n;
   }
 
   /**

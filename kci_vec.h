@@ -72,6 +72,10 @@ int kci_vec_reserve(KciVec *v, uint32_t n);
  * new vector count, or -1 on error. Adding invalidates any previously built graph (call kci_vec_build again). With
  * kci_vec_set_dedup, an id that shared another id's row and is added again gets its new vector. Ids are keys: the last row added for an id counts. */
 int64_t kci_vec_add(KciVec *v, uint64_t id, const float *vec);
+/* The same for n rows at once (n x dim floats, n ids), on `threads` threads (0 = all cores). A row kci_vec_add
+ * would refuse is left out and the others are added; refused (n bytes, may be NULL) gets 1 for such a row, 0 for
+ * the others. Returns how many were added, -1 (nothing added) when out of memory. */
+int64_t kci_vec_add_many(KciVec *v, const uint64_t *ids, const float *rows, size_t n, int threads, uint8_t *refused);
 int64_t kci_vec_add_i8(KciVec *v, uint64_t id, const int8_t *vec);
 
 /* The graph and traversal stay int8 (1/4 RAM); in production the float store is memory-mapped from disk so RAM
@@ -94,6 +98,13 @@ int kci_vec_build(KciVec *v, int threads, double *out_secs);
 /* The graph is of the same kind (same file format, same searches, rows can be added and deleted after); efc is
  * used for the upper layers only. Below 20,000 rows it is the same as kci_vec_build. Returns as kci_vec_build. */
 int kci_vec_build_fast(KciVec *v, int threads, double *out_secs);
+/* Instead of kci_vec_build, for an index that is only asked for exact answers: makes the rows ready for
+ * kci_vec_search_exact (_filtered) without the graph, so in a fraction of the time and memory of a build. The
+ * answers are those of kci_vec_search_exact on a built index. kci_vec_insert, _delete, _forget, _compact,
+ * _exact_short (_auto), _save and _load work on it; the graph searches return -1 (kci_vec_search too, unless
+ * kci_vec_set_exact is on), and so do kci_vec_image_save, kci_vec_build_qg and the other calls that need a graph.
+ * kci_vec_build later makes the graph. Returns 0 / -1 */
+int      kci_vec_build_exact(KciVec *v, int threads, double *out_secs);
 
 /* Approximate top-k search via HNSW. Fills out_ids[0..ret) and (if non-NULL) out_scores[] with cosine similarity,
  * best first. Returns the number of results (<= k), or -1 if no graph is built. */
@@ -150,6 +161,9 @@ int kci_vec_score_exact(KciVec *v, const float *query, const float *xs, int n, f
  * id < nbits and bit (id & 63) of bits[id >> 6] is set. Usable with every filtered search. */
 typedef struct { const uint64_t *bits; uint64_t nbits; } KciVecIdBits;
 int kci_vec_filter_id_bits(uint64_t id, void *ctx);
+/* The same for any ids: ctx points to a KciVecIdList, ids in ascending order; id passes when it is there. */
+typedef struct { const uint64_t *ids; uint64_t n; } KciVecIdList;
+int kci_vec_filter_id_list(uint64_t id, void *ctx);
 
 /* ── Incremental update (single-writer: do NOT call concurrently with searches;
  * pause serving, batch updates, resume). All require a built graph; insert also
@@ -162,13 +176,15 @@ int64_t kci_vec_insert(KciVec *v, uint64_t id, const float *vec);
  * found. Update = delete then insert. -1 also when the index is not built (never, or rows were added with
  * kci_vec_add after the build): build first, then delete. */
 int kci_vec_delete(KciVec *v, uint64_t id);
-/* Forget id for good: every row of it (also tombstoned earlier versions) is zeroed and removed, its list entries
- * cleared, and the centroid of every list it was in computed again from the remaining live members (their codes
- * encoded again): nothing of the vector stays in RAM or in a later save, except its share in the global 4-bit
- * codebooks (trained on a sample of up to 16,384 residuals). -2 (rebuild instead) for a graph, mmap'd floats,
- * low-rank lists, or an index with neither floats nor a float source. Rows removed (0 = absent), -1 on error.
- * Recreate searchers afterwards. */
+/* Forget id for good: every row of it (also the versions deleted earlier) is removed, with its links in the graph
+ * and its entries in the partitions: nothing of the vector stays in memory or in a file saved afterwards. What
+ * stays is its share in numbers that describe all rows together (the int8 scale, the mean, the codebooks of the
+ * partitions, the data of kci_vec_exact_short). An id deleted with kci_vec_delete can be forgotten afterwards. The
+ * quantized graph is dropped, as by an insert. -2 (rebuild instead) for floats in a mapped file, low-rank lists, or
+ * lists with neither floats nor a float source. Returns the rows removed (0 = absent), -1 on error. Recreate
+ * searchers afterwards. For many ids use kci_vec_forget_many: one call costs about the same for one id as for many. */
 int kci_vec_forget(KciVec *v, uint64_t id);
+int kci_vec_forget_many(KciVec *v, const uint64_t *ids, size_t n);
 /* Rebuild over only the live vectors, reclaiming tombstoned slots. Returns the new
  * live count. Requires retained floats; a no-op (returns count) if nothing dead. */
 uint32_t kci_vec_compact(KciVec *v);
@@ -516,16 +532,19 @@ int      kci_vec_exact_by_proof(const KciVec *v);
 /* Extra data that makes kci_vec_search_exact faster on vectors such as sentence embeddings. The answer does not
  * change. m: its size in bytes a row (0 = dim / 4; 8 .. dim / 2, at most 1024; m < 0 drops the data). Memory: m + 8
  * bytes a row. out_share (may be NULL): a number between 0 and 1 that tells how well the data suits it - about 0.8
- * and up it helps, well below it does not. Needs what kci_vec_exact_by_proof needs. Dropped when rows are added,
- * deleted or replaced (call it again). Not while searches run. Returns 0, -1 on a bad m, no floats / no graph, or
- * no memory. kci_vec_save writes the data into the file (m + 8 bytes a row more) and kci_vec_load reads it back.
- * Not with KCI_VEC_SAVE_NO_FLOAT and not in an image (kci_vec_image_save). Versions before 0.2.23 load such a file
- * without the data. */
+ * and up it helps, well below it does not. Needs what kci_vec_exact_by_proof needs. Kept by kci_vec_insert,
+ * _delete, _forget and _compact; dropped by kci_vec_add and kci_vec_set_float (call it again). Not while searches
+ * run. Returns 0, -1 on a bad m, no floats, or no memory. kci_vec_save writes the data into the file (m + 8 bytes a
+ * row more) and kci_vec_load reads it back. Not with KCI_VEC_SAVE_NO_FLOAT and not in an image
+ * (kci_vec_image_save). Versions before 0.2.23 load such a file without the data. */
 int      kci_vec_exact_short(KciVec *v, int m, int threads, float *out_share);
 /* kci_vec_exact_short, kept only where it helps: when the number it reports is below min_share (0.8 is a good
  * line) nothing is made, at a fraction of the work. Returns 0 made, 1 not made (the index has no such data then),
  * -1 as kci_vec_exact_short. */
 int      kci_vec_exact_short_if(KciVec *v, int m, int threads, float min_share, float *out_share);
+/* kci_vec_exact_short with the size chosen for the data, kept only where it helps. kci_vec_exact_short_m tells the
+ * size. Returns 0 made, 1 not made, -1 as kci_vec_exact_short. */
+int      kci_vec_exact_short_auto(KciVec *v, int threads, float *out_share);
 /* With or without misses: the caller chooses. on = 1: kci_vec_search, kci_vec_search_r, kci_vec_search_rerank and
  * kci_vec_search_filtered return what kci_vec_search_exact (_filtered) returns - no row is missed, whatever ef /
  * rerank_n are given (they are not used) - and take longer; the time grows with the number of rows. on = 0, as an

@@ -13,7 +13,7 @@
 typedef struct { KciVec *v; KciVecSearcher *s; int busy;            /* busy: an async build holds the index */
                  int readers; KciVecSearcher *pool[KN_POOL]; int npool;         /* async searches under way; their searchers, kept for the next */
                  int warm; } Kn;   /* bit 1 / 2: a graph / an exact search has run since the index last changed */
-typedef struct { const uint64_t *ids; size_t n; } KnIds;            /* a filter: sorted ids */
+typedef KciVecIdList KnIds;                                         /* a filter: sorted ids */
 
 static napi_value kn_throw(napi_env env, const char *msg){ napi_throw_error(env, NULL, msg); return NULL; }
 #define ARGS(N) size_t argc=(N); napi_value a[(N)]; if(napi_get_cb_info(env,info,&argc,a,NULL,NULL)!=napi_ok || argc<(N)) return kn_throw(env,"kci_vec: too few arguments")
@@ -106,11 +106,7 @@ static char *kn_path(napi_env env, napi_value x){
 #define KN_BAD_PATH "kci_vec: bad path"
 #endif
 static napi_value kn_num(napi_env env, double d){ napi_value r; napi_create_double(env,d,&r); return r; }
-static int kn_idf(uint64_t id, void *ctx){                          /* KciVecFilter: only reads, any thread */
-    const KnIds *f=ctx; size_t lo=0, hi=f->n;
-    while(lo<hi){ size_t m=lo+(hi-lo)/2; if(f->ids[m]<id) lo=m+1; else hi=m; }
-    return lo<f->n && f->ids[lo]==id;
-}
+#define kn_idf kci_vec_filter_id_list
 
 /* create(dim, M, efc, metric 0 cosine / 1 l2 / 2 ip, maxNorm, keepFloat, dedup) */
 static napi_value kn_create(napi_env env, napi_callback_info info){
@@ -159,16 +155,20 @@ static napi_value kn_add(napi_env env, napi_callback_info info){
 
 /* build + what the Python client does after it: the search width this data needs when the exact answer is not the
  * default (or the index is large), and the short rows for the exact answer where they pay. */
-typedef struct { Kn *h; int threads, rerank, rc, ef; double secs; float rec; napi_deferred def; napi_async_work work; napi_ref ref; } KnB;
+typedef struct { Kn *h; int threads, rerank, flat, rc, ef; double secs; float rec; napi_deferred def; napi_async_work work; napi_ref ref; } KnB;
 static void kn_build_all(KnB *b){
     KciVec *v=b->h->v; b->ef=0; b->rec=-1.0f; b->secs=0;
     kn_drop_s(b->h);
+    if(b->flat){
+        b->rc=kci_vec_build_exact(v,b->threads,&b->secs);
+        if(!b->rc && kci_vec_dim(v)>=32 && kci_vec_exact_by_proof(v)==1){ float sh=0; (void)kci_vec_exact_short_auto(v,b->threads,&sh); }
+        return; }
     b->rc=kci_vec_build(v,b->threads,&b->secs); if(b->rc) return;
     double cells=(double)kci_vec_count(v)*(double)kci_vec_dim(v);
     int fl=kci_vec_has_floats(v)==1, proof=kci_vec_exact_by_proof(v)==1;
     int small = fl ? (cells<=1e7 || proof) : cells<=1e7;
     if(!small || cells>4e7){ float r=-1.0f; int e=kci_vec_calibrate(v,10,b->rerank,0.98f,128,b->threads,&r); if(e>0){ b->ef=e; b->rec=r; } }
-    if(kci_vec_dim(v)>=32 && small && proof){ float sh=0; (void)kci_vec_exact_short_if(v,0,b->threads,0.8f,&sh); }
+    if(kci_vec_dim(v)>=32 && small && proof){ float sh=0; (void)kci_vec_exact_short_auto(v,b->threads,&sh); }
 }
 static napi_value kn_build_res(napi_env env, const KnB *b){     /* [seconds, calibrated ef or 0, its recall or -1, unreached] */
     napi_value r; napi_create_array_with_length(env,4,&r);
@@ -177,9 +177,9 @@ static napi_value kn_build_res(napi_env env, const KnB *b){     /* [seconds, cal
     return r;
 }
 static napi_value kn_build(napi_env env, napi_callback_info info){
-    ARGS(3); Kn *h=kn_w(env,a[0]); if(!h) return NULL;
+    ARGS(4); Kn *h=kn_w(env,a[0]); if(!h) return NULL;
     KnB b; memset(&b,0,sizeof b); b.h=h;
-    if(!kn_i32(env,a[1],&b.threads) || !kn_i32(env,a[2],&b.rerank)) return kn_throw(env,"kci_vec: bad arguments");
+    if(!kn_i32(env,a[1],&b.threads) || !kn_i32(env,a[2],&b.rerank) || !kn_i32(env,a[3],&b.flat)) return kn_throw(env,"kci_vec: bad arguments");
     kn_build_all(&b);
     if(b.rc) return kn_throw(env,"kci_vec: build failed (no vectors, or out of memory)");
     return kn_build_res(env,&b);
@@ -194,10 +194,10 @@ static void kn_build_done(napi_env env, napi_status st, void *data){
     napi_delete_reference(env,b->ref); napi_delete_async_work(env,b->work); free(b);
 }
 static napi_value kn_build_async(napi_env env, napi_callback_info info){
-    ARGS(3); Kn *h=kn_w(env,a[0]); if(!h) return NULL;
+    ARGS(4); Kn *h=kn_w(env,a[0]); if(!h) return NULL;
     KnB *b=calloc(1,sizeof(KnB)); if(!b) return kn_throw(env,"kci_vec: out of memory");
     b->h=h; napi_value pr, name;
-    if(!kn_i32(env,a[1],&b->threads) || !kn_i32(env,a[2],&b->rerank)){ free(b); return kn_throw(env,"kci_vec: bad arguments"); }
+    if(!kn_i32(env,a[1],&b->threads) || !kn_i32(env,a[2],&b->rerank) || !kn_i32(env,a[3],&b->flat)){ free(b); return kn_throw(env,"kci_vec: bad arguments"); }
     napi_create_string_utf8(env,"kci_vec.build",NAPI_AUTO_LENGTH,&name);
     if(napi_create_promise(env,&b->def,&pr)!=napi_ok || napi_create_reference(env,a[0],1,&b->ref)!=napi_ok
        || napi_create_async_work(env,NULL,name,kn_build_exec,kn_build_done,b,&b->work)!=napi_ok){ free(b); return kn_throw(env,"kci_vec: cannot start the build"); }
@@ -209,9 +209,10 @@ static napi_value kn_build_async(napi_env env, napi_callback_info info){
 /* search(h, q Float32Array, k, mode 0 graph / 1 exact, ef, rerankN, threads, filter ids or null) -> [ids, scores, n]; n < 0: refused */
 static napi_value kn_search(napi_env env, napi_callback_info info){
     ARGS(8); Kn *h=kn_h(env,a[0]); if(!h) return NULL;
-    const float *q; size_t qn; int32_t k,mode,ef,rn,th; KnIds f={NULL,0}; int filt=!kn_null(env,a[7]);
+    const float *q; size_t qn, fn=0; int32_t k,mode,ef,rn,th; KnIds f={NULL,0}; int filt=!kn_null(env,a[7]);
     if(!kn_f32a(env,a[1],&q,&qn) || !kn_i32(env,a[2],&k) || !kn_i32(env,a[3],&mode) || !kn_i32(env,a[4],&ef) || !kn_i32(env,a[5],&rn)
-       || !kn_i32(env,a[6],&th) || (filt && !kn_u64a(env,a[7],&f.ids,&f.n))) return kn_throw(env,"kci_vec: bad arguments");
+       || !kn_i32(env,a[6],&th) || (filt && !kn_u64a(env,a[7],&f.ids,&fn))) return kn_throw(env,"kci_vec: bad arguments");
+    f.n=fn;
     if(qn!=(size_t)kci_vec_dim(h->v)) return kn_throw(env,"kci_vec: the query does not hold dim numbers");
     if(k<1 || k>16000000) return kn_throw(env,"kci_vec: k must be 1 .. 16,000,000");
     napi_value bi, bs, ids, sc, r; void *pi=NULL, *ps=NULL;
@@ -301,6 +302,11 @@ static napi_value kn_del(napi_env env, napi_callback_info info){
     if(napi_get_value_bigint_uint64(env,a[1],&id,&ok)!=napi_ok || !ok) return kn_throw(env,"kci_vec: bad id");
     napi_value r; napi_get_boolean(env, kci_vec_delete(h->v,id)==0, &r); return r;
 }
+static napi_value kn_forget(napi_env env, napi_callback_info info){
+    ARGS(2); Kn *h=kn_w(env,a[0]); if(!h) return NULL;
+    const uint64_t *ids; size_t n; if(!kn_u64a(env,a[1],&ids,&n)) return kn_throw(env,"kci_vec: bad arguments");
+    kn_drop_s(h); return kn_num(env,kci_vec_forget_many(h->v,ids,n));
+}
 static napi_value kn_compact(napi_env env, napi_callback_info info){
     ARGS(1); Kn *h=kn_w(env,a[0]); if(!h) return NULL;
     kn_drop_s(h); return kn_num(env,kci_vec_compact(h->v));
@@ -374,7 +380,7 @@ NAPI_MODULE_INIT(){
 #endif
     static const struct { const char *name; napi_callback fn; } f[] = {
         {"create",kn_create},{"close",kn_close},{"info",kn_info},{"add",kn_add},{"build",kn_build},{"buildAsync",kn_build_async},
-        {"search",kn_search},{"searchAsync",kn_search_async},{"del",kn_del},{"compact",kn_compact},{"shrink",kn_shrink},{"save",kn_save},{"load",kn_load},{"knn",kn_knn},
+        {"search",kn_search},{"searchAsync",kn_search_async},{"del",kn_del},{"compact",kn_compact},{"forget",kn_forget},{"shrink",kn_shrink},{"save",kn_save},{"load",kn_load},{"knn",kn_knn},
         {"seal",kn_seal},{"unseal",kn_unseal} };
     for(size_t i=0;i<sizeof f/sizeof f[0];i++){
         napi_value fn; if(napi_create_function(env,f[i].name,NAPI_AUTO_LENGTH,f[i].fn,NULL,&fn)!=napi_ok) return NULL;

@@ -113,6 +113,19 @@ try {
   const one = new Store(); one.add([{ id: 'only', vector: [1, 2, 3] }]);
   ok('one record, no text, no fields', one.search([1, 2, 3], 5)[0].id === 'only' && one.get('only').text === '' && Object.keys(one.get('only').fields).length === 0);
   one.delete('only'); one.add([{ id: 'again', vector: [3, 2, 1], text: 't' }]);
+  {   // forget: the bytes of the vector are in the folder after delete(), not after forget()
+    const s = new Store(), vec = (i) => Float32Array.from([Math.cos(i), Math.sin(i), Math.cos(i * 3.3)]).map((x, d, a) => x / Math.hypot(...a)), dir = path.join(tmp, 'forget');
+    s.add(Array.from({ length: 200 }, (_, i) => ({ id: 'r' + i, vector: vec(i), text: 'text ' + i })));
+    const raw = (i) => Buffer.from(vec(i).buffer), file = () => { s.save(dir); return fs.readFileSync(path.join(dir, 'dense.kvec')); };
+    const kept = raw(50), there = file().includes(kept);
+    s.delete('r7'); const marked = file().length; const n0 = s.forget(); const cleaned = file().length;
+    ok('forget() without ids: what was deleted goes', there && n0 === 0 && cleaned < marked);
+    ok('forget: one id, a list, ids that are not there', s.forget('r50') === 1 && s.forget(['r51', 'r52', 'r51', 'nobody']) === 2 && s.size === 196 && !file().includes(kept));
+    const b = Store.load(dir); ok('forget: the rest answers, also read back', [0, 49, 53, 199].every((i) => s.search(vec(i), 1)[0].id === 'r' + i && b.search(vec(i), 1)[0].id === 'r' + i) && b.forget('r0') === 1 && b.size === 195);
+    throws('forget: an id that is not a string', () => s.forget([5]), /string/);
+    ok('forget: all, then filled again', s.forget(s.ids()) === 196 && s.size === 0 && s.add([{ id: 'n', vector: vec(3) }]).length === 1 && s.search(vec(3), 1)[0].id === 'n');
+    b.close(); s.close();
+  }
   ok('emptied and filled again', one.size === 1 && one.search([3, 2, 1], 5).map((h) => h.id).join() === 'again');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

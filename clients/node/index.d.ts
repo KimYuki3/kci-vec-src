@@ -48,14 +48,17 @@ export class KciVec {
   readonly closed: boolean;
   add(id: Id, vec: Vector): void;
   addMany(ids: Ids, rows: Vector[] | Float32Array): number;
-  build(opts?: { threads?: number }): number;
-  buildAsync(opts?: { threads?: number }): Promise<number>;
+  /** graph: false = no graph, only what the exact answer needs: a much shorter build, the same answers from search() with nothing else given */
+  build(opts?: { threads?: number; graph?: boolean }): number;
+  buildAsync(opts?: { threads?: number; graph?: boolean }): Promise<number>;
   search(query: Vector, k?: number, opts?: SearchOptions): Hit[];
   searchAsync(query: Vector, k?: number, opts?: SearchOptions): Promise<Hit[]>;
   /** Every row at least as near as score (squared distance at most score for 'l2'), best first, none missed. 'auto' (cosine): the line where the scores drop the most. */
   searchWithin(query: Vector, score: number | 'auto', opts?: WithinOptions): Hit[];
   insert(id: Id, vec: Vector): void;
   delete(id: Id): boolean;
+  /** Take ids out for good: in neither the memory nor a file saved afterwards. Returns how many were there. */
+  forget(ids: Id | Ids): number;
   compact(): number;
   /** the smallest form, for searching only (one way); save() then writes the small index */
   shrink(opts?: { lowBits?: 2 | 4; threads?: number }): void;
@@ -89,6 +92,8 @@ export class Store {
   /** an id that is already there is refused unless replace is true; a call that throws has added nothing */
   add(records: StoreRecord[], opts?: { replace?: boolean }): string[];
   delete(id: string): boolean;
+  /** Take them out for good: nothing of them is in the folder the next save() writes. Without ids: what was deleted earlier. Returns how many were there. */
+  forget(ids?: string | Iterable<string>): number;
   /** best first. cosine / ip: larger = nearer; l2: the squared distance, smaller = nearer */
   search(vector: Vector, k?: number, opts?: { where?: Condition; filter?: Iterable<string> }): StoreHit[];
   /** key: a passphrase; the index, the ids, the texts and the fields are then encrypted */
@@ -118,6 +123,8 @@ export class TextIndex {
   /** ids left out: '1', '2', ... An id that is already there is refused unless replace is true; a call that throws has added nothing */
   add(texts: string[] | string, opts?: { ids?: string[]; fields?: (Fields | null)[]; replace?: boolean }): Promise<string[]>;
   delete(id: string): boolean;
+  /** Take them out for good: nothing of them is in the folder the next save() writes. Without ids: what was deleted earlier. Returns how many were there. */
+  forget(ids?: string | Iterable<string>): number;
   /** best first (larger = nearer); a text is answered once, by its best part */
   search(query: string, k?: number, opts?: { where?: Condition; filter?: Iterable<string> }): Promise<TextHit[]>;
   /** Every text whose best part is at least as near as score (cosine), best first, each once, none missed. 'auto': the line where the scores drop the most. */

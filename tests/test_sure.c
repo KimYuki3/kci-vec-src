@@ -1,6 +1,7 @@
 /*
 
  */
+#define KV_SS_FLOOR 0
 #include "kci_vec.c"
 #include <stdio.h>
 
@@ -66,6 +67,25 @@ static void run(int metric, int dim, int n, int shape){
           if(shape==3) CHECK(rc == 0, "%s: no short rows on data that spreads along few directions (share %.3f)", what, share);
           if(rc == 0) same(v, Q, nq, dim, 10, 2, NULL, "  with the short rows made by kci_vec_exact_short_if");
           printf("  kci_vec_exact_short_if at 0.8: %s (share %.3f)\n", rc == 0 ? "made" : "not made", share); }
+        { const int rc = kci_vec_exact_short_auto(v, 4, &share), am = kci_vec_exact_short_m(v);
+          CHECK((rc == 0 && am >= 8 && am <= dim*3/8) || (rc == 1 && am == 0), "%s: kci_vec_exact_short_auto %d, m %d", what, rc, am);
+          CHECK(shape != 3 || rc == 0, "%s: kci_vec_exact_short_auto made nothing (share %.3f)", what, share);
+          if(rc == 0){ same(v, Q, nq, dim, 10, 2, NULL, "  with the short rows made by kci_vec_exact_short_auto");
+                       same(v, Q, nq, dim, 10, 2, even, "  the same with a filter"); }
+          printf("  kci_vec_exact_short_auto: m %d (share %.3f)\n", am, share); }
+        { KciVec *u = metric==0 ? kci_vec_new_l2(dim, 16, 100, 0.0f) : metric==2 ? kci_vec_new_ip(dim, 16, 100, 0.0f) : kci_vec_new(dim, 16, 100);
+          kci_vec_keep_float(u, 1);
+          for(int i=0;i<n;i++) kci_vec_add(u, (uint64_t)i, X + (size_t)i*dim);
+          CHECK(kci_vec_build_exact(u, 4, NULL) == 0, "%s: kci_vec_build_exact", what);
+          kci_vec_delete(u, 1); kci_vec_delete(u, (uint64_t)n/64); kci_vec_delete(u, (uint64_t)n-1);
+          for(int T=1;T<=4;T+=3){
+              const int rc = kci_vec_exact_short_auto(u, T, &share), am = kci_vec_exact_short_m(u);
+              CHECK((rc == 0 && am >= 8 && am <= dim*3/8) || (rc == 1 && am == 0), "%s, no graph: kci_vec_exact_short_auto %d, m %d", what, rc, am);
+              CHECK(shape != 3 || rc == 0, "%s, no graph: kci_vec_exact_short_auto made nothing (share %.3f)", what, share);
+              same(u, Q, nq, dim, 10, 2, NULL, "  no graph");
+              same(u, Q, nq, dim, 10, 2, even, "  no graph, with a filter");
+              printf("  no graph, %d threads: m %d (share %.3f)\n", T, am, share); }
+          kci_vec_free(u); }
         CHECK(kci_vec_exact_short(v, 0, 4, &share) == 0, "%s: kci_vec_exact_short", what);
         same(v, Q, nq, dim, 10, 1, NULL, "  with the short rows");
         same(v, Q, nq, dim, 100, 4, NULL, "  with the short rows");
