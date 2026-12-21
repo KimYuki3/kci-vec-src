@@ -1,0 +1,174 @@
+# sqlite-kcivec
+
+Vector search inside SQLite. A loadable extension built on [KCI-Vec](../../README.md) that takes the SQL of [sqlite-vec](https://github.com/asg017/sqlite-vec).
+
+Alpha (0.1.0a1): the first public version. The file format and the SQL may still change.
+
+[日本語](README_ja.md)
+
+```
+pip install --pre sqlite-kcivec        # Python
+npm install sqlite-kcivec@alpha        # Node.js
+```
+
+## Try it
+
+```python
+import sqlite3, sqlite_kcivec
+
+db = sqlite3.connect("my.db")
+db.enable_load_extension(True)
+sqlite_kcivec.load(db)
+
+db.execute("create virtual table docs using kcivec(id text primary key, embedding float[4], lang text)")
+with db:
+    db.execute("insert into docs(id, embedding, lang) values (?, ?, ?)",
+               ("a", sqlite_kcivec.serialize_float32([1, 0, 0, 0]), "en"))
+    db.execute("insert into docs(id, embedding, lang) values (?, ?, ?)", ("b", "[0.9, 0.1, 0, 0]", "ja"))
+
+q = sqlite_kcivec.serialize_float32([1, 0, 0, 0])
+print(db.execute("select id, distance from docs where embedding match ? and k = 2", (q,)).fetchall())
+print(db.execute("select id from docs where embedding match ? and lang = 'ja' order by distance limit 1", (q,)).fetchall())
+```
+
+Node.js (better-sqlite3, `node:sqlite` with `allowExtension: true`, or `bun:sqlite`):
+
+```js
+const kcivec = require('sqlite-kcivec');
+kcivec.load(db);
+db.exec('create virtual table docs using kcivec(embedding float[384])');
+```
+
+Any other program that can load a SQLite extension can load the library itself (`kcivec.so`, `kcivec.dylib`, `kcivec.dll`): `select load_extension('./kcivec')`.
+
+## Coming from sqlite-vec
+
+To keep the SQL as it is, change the two lines that load the extension. On that connection `using vec0(...)` makes a kcivec table.
+
+```python
+import sqlite_kcivec                   # was: import sqlite_vec
+sqlite_kcivec.load(db, vec0=True)      # was: sqlite_vec.load(db)      Node: kcivec.load(db, { vec0: true })     SQL: select kcivec_as_vec0()
+```
+
+- Not together with sqlite-vec on one connection (it is refused).
+- The tables are kcivec tables. sqlite-vec cannot open them, and kcivec cannot open a table made by sqlite-vec; copy it with the statement below.
+- Of 64 statements written the way sqlite-vec's documentation writes them, 62 give the same result in both (`compat_vec0.py`). The other two are an UPDATE of a `partition key` column and the SELECT after it: sqlite-vec refuses the UPDATE, kcivec does it.
+- `partition key` and `chunk_size=` are accepted and have no effect (the column works as an ordinary column).
+
+A `vec0` table that already exists is copied with one statement, with both extensions loaded and without `vec0=True`:
+
+```sql
+create virtual table docs2 using kcivec(embedding float[768]);
+insert into docs2(rowid, embedding) select rowid, embedding from docs;
+```
+
+## What you can write
+
+**Tables**
+
+- One to four vector columns: `name float[N]`, `name int8[N]`, `name bit[N]` (N a multiple of 8). Each has its own kind, length and distance, and they can stand anywhere among the other columns.
+- Before them, optionally, `id integer primary key` or `id text primary key`.
+- Up to 16 other columns (`text`, `integer`, `float`, ...).
+- Distance: L2 by default; `float[N] distance_metric=cosine` for cosine distance; Hamming distance for `bit[N]`.
+
+**Searches**
+
+- `where embedding match ? and k = 10`, or `where embedding match ? order by distance limit 10`.
+- In a table with several vector columns, the column to search is the one left of `match`.
+- Conditions on the other columns (`=`, `<`, `in`, `like`, `is null`, ...) and `rowid in (...)` are applied before the search: the result is the k nearest among the rows that pass.
+- Joins with other tables, `offset`.
+- The search is exact by default.
+
+**Writes**
+
+- `insert`, `update`, `delete`, `insert or replace`, `insert or ignore`, transactions, savepoints and rollback.
+- A vector is given as a float32 blob, as text `'[0.1, 0.2, ...]'`, or through `vec_f32(?)`, `vec_int8(?)`, `vec_bit(?)`.
+- `alter table ... rename to`, `drop table`.
+
+**Functions**
+
+`vec_f32`, `vec_int8`, `vec_bit`, `vec_length`, `vec_to_json`, `vec_normalize`, `vec_slice`, `vec_add`, `vec_sub`, `vec_quantize_int8`, `vec_quantize_binary`, `vec_distance_l2`, `vec_distance_cosine`, `vec_distance_l1`, `vec_distance_hamming`, `vec_version`, `kcivec_version`.
+
+**Commands**
+
+A command is an insert into the column that has the table's name.
+
+| Command | What it does |
+|---|---|
+| `insert into docs(docs) values ('save-index')` | Saves the index in a file next to the database, so that the first search after opening does not have to read the table. The file is optional: the database alone is always enough. |
+| `'check-index'` | Checks the saved index against the table. |
+| `'build-graph'` | Builds an index for approximate search and saves it. `'ef=128'` sets how wide it searches. |
+| `'build-graph-small'` | The same with a smaller file. |
+| `'drop-index'` | Removes the saved index; searches are exact again. |
+| `'max-memory=1024'` | The most memory (MB) this table's index may take; `0` for no limit. |
+
+## Memory
+
+By default a table's index in memory is limited to 256 MB (rows x length x 5 bytes). A larger table is answered from the table itself, and the answer is the same. Change the limit per table with `'max-memory=N'`, or the default with the environment variable `KCIVEC_MEMORY` (MB, 0 for no limit). A saved index is used whatever the limit.
+
+## Searching an ordinary table
+
+If the vectors are already in a column of an ordinary table, they can be searched where they are. Nothing is added to the database.
+
+```sql
+-- given docs(id INTEGER PRIMARY KEY, title TEXT, embedding BLOB)
+SELECT d.title, s.distance
+FROM kcivec_search('docs', 'embedding', ?, 10) AS s
+JOIN docs AS d ON d.rowid = s.rowid
+ORDER BY s.distance;
+
+SELECT rowid, distance FROM kcivec_search('docs', 'embedding', ?, 10, 'cosine');   -- L2 by default
+```
+
+- The arguments are the table, the column, the query vector and the number of rows; then, optionally, the distance (`'l2'` or `'cosine'`) and a list of rowids.
+- The column holds float32 blobs, int8 blobs, or text `'[0.1, 0.2, ...]'`. Rows with NULL are skipped. Vectors of different lengths are an error.
+- The answer is exact. Among rows at the same distance, the smaller rowid comes first.
+- `select kcivec_search_memory(1024)` sets the memory limit of these searches for the connection (MB; `-1` no limit, `0` never keep an index). `select kcivec_search_stats()` reports what the searches did.
+
+With a list of rowids as the sixth argument, the result is the k nearest among those rows:
+
+```sql
+SELECT rowid, distance
+FROM kcivec_search('docs', 'embedding', ?, 10, 'l2',
+                   (SELECT json_group_array(id) FROM docs WHERE lang = 'ja' AND year >= 2020));
+```
+
+For a table that is written to between searches, one call keeps the searches from reading the whole table again:
+
+```sql
+SELECT kcivec_follow('docs', 'embedding');      -- adds a small table docs_embedding_kcivec_log and three triggers
+SELECT kcivec_unfollow('docs', 'embedding');    -- removes them
+```
+
+The triggers are plain SQL, so connections that write to `docs` do not need the extension.
+
+## Not there
+
+- More than four vector columns in a table.
+- `vec_each` and the other table functions of sqlite-vec.
+- `indexed by rescore(...)` and `diskann(...)`.
+- Phones and browsers.
+
+## Systems
+
+The packages carry the compiled extension for Windows (x64), macOS 11 or later (Apple silicon and Intel) and Linux with glibc 2.28 or later (x86-64 and ARM64). The x86-64 builds need a processor with AVX2.
+
+Python's `sqlite3` must be able to load extensions (`enable_load_extension`). On macOS the Python that comes with the system cannot; the Python of Homebrew can.
+
+## Building and testing
+
+```sh
+# Linux (x86-64). Add the folder of sqlite3ext.h with -I if it is not a system header.
+gcc -O2 -march=x86-64-v3 -maes -fPIC -shared -I../.. kcivec_sqlite.c ../../kci_vec.c -lpthread -lm -o kcivec.so
+for t in test_kcivec_sqlite.py test_kcivec_sqlite2.py test_kcivec_sqlite3.py test_kcivec_sqlite4.py test_kcivec_sqlite5.py test_kcivec_sqlite6.py test_kcivec_sqlite7.py; do python $t; done
+
+# macOS: the sqlite3ext.h of the SDK does not allow loadable extensions; use the one of Homebrew's SQLite or of sqlite.org
+cc -O2 -mcpu=apple-m1 -fPIC -dynamiclib -I../.. -I/opt/homebrew/opt/sqlite/include kcivec_sqlite.c ../../kci_vec.c -lpthread -lm -o kcivec.dylib
+
+# Windows (MinGW-w64)
+gcc -O2 -march=x86-64-v3 -maes -shared -static -static-libgcc -I../.. kcivec_sqlite.c ../../kci_vec.c -o kcivec.dll
+```
+
+The tests need Python with NumPy. `compat_vec0.py` also needs the `sqlite-vec` package.
+
+License: MIT.

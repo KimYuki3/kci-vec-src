@@ -1,0 +1,174 @@
+# sqlite-kcivec
+
+SQLite の中でベクトル検索をする拡張です。[KCI-Vec](../../README_ja.md) の上に作ってあり、[sqlite-vec](https://github.com/asg017/sqlite-vec) と同じ形の SQL で使えます。
+
+試験版 (0.1.0a1): 最初の公開の版です。ファイルの形と SQL は、まだ変わることがあります。
+
+[English](README.md)
+
+```
+pip install --pre sqlite-kcivec        # Python
+npm install sqlite-kcivec@alpha        # Node.js
+```
+
+## 試す
+
+```python
+import sqlite3, sqlite_kcivec
+
+db = sqlite3.connect("my.db")
+db.enable_load_extension(True)
+sqlite_kcivec.load(db)
+
+db.execute("create virtual table docs using kcivec(id text primary key, embedding float[4], lang text)")
+with db:
+    db.execute("insert into docs(id, embedding, lang) values (?, ?, ?)",
+               ("a", sqlite_kcivec.serialize_float32([1, 0, 0, 0]), "en"))
+    db.execute("insert into docs(id, embedding, lang) values (?, ?, ?)", ("b", "[0.9, 0.1, 0, 0]", "ja"))
+
+q = sqlite_kcivec.serialize_float32([1, 0, 0, 0])
+print(db.execute("select id, distance from docs where embedding match ? and k = 2", (q,)).fetchall())
+print(db.execute("select id from docs where embedding match ? and lang = 'ja' order by distance limit 1", (q,)).fetchall())
+```
+
+Node.js (better-sqlite3、`allowExtension: true` を付けた `node:sqlite`、`bun:sqlite`):
+
+```js
+const kcivec = require('sqlite-kcivec');
+kcivec.load(db);
+db.exec('create virtual table docs using kcivec(embedding float[384])');
+```
+
+SQLite の拡張を読み込めるプログラムなら、ライブラリそのもの (`kcivec.so`、`kcivec.dylib`、`kcivec.dll`) を読み込めます: `select load_extension('./kcivec')`。
+
+## sqlite-vec から替えるとき
+
+SQL をそのままにしたいときは、拡張を読み込む 2 行だけ替えます。その接続では `using vec0(...)` が kcivec の表になります。
+
+```python
+import sqlite_kcivec                   # 前: import sqlite_vec
+sqlite_kcivec.load(db, vec0=True)      # 前: sqlite_vec.load(db)      Node: kcivec.load(db, { vec0: true })     SQL: select kcivec_as_vec0()
+```
+
+- sqlite-vec と同じ接続では使えません (断ります)。
+- できる表は kcivec の表です。sqlite-vec では開けません。sqlite-vec が作った表を kcivec で開くこともできません (下の 1 文で写します)。
+- sqlite-vec の説明書の書き方で書いた 64 文のうち、62 文が両方で同じ結果になります (`compat_vec0.py`)。残りの 2 文は `partition key` の列の UPDATE とそのあとの SELECT です (sqlite-vec は UPDATE を断り、kcivec は実行します)。
+- `partition key` と `chunk_size=` は受け取りますが、働きはありません (普通の列になります)。
+
+すでにある `vec0` の表は、両方の拡張を読み込んで (`vec0=True` は付けずに) 1 文で写せます。
+
+```sql
+create virtual table docs2 using kcivec(embedding float[768]);
+insert into docs2(rowid, embedding) select rowid, embedding from docs;
+```
+
+## 書けるもの
+
+**表**
+
+- ベクトルの列を 1 つから 4 つ: `name float[N]`、`name int8[N]`、`name bit[N]` (N は 8 の倍数)。種類・長さ・距離は列ごとに決められ、ほかの列と好きな順に並べられます。
+- その前に、必要なら `id integer primary key` か `id text primary key`。
+- ほかの列 (`text`、`integer`、`float` など) を 16 個まで。
+- 距離: 既定は L2。`float[N] distance_metric=cosine` でコサイン距離。`bit[N]` はハミング距離 (違うビットの数)。
+
+**検索**
+
+- `where embedding match ? and k = 10`、または `where embedding match ? order by distance limit 10`。
+- ベクトルの列が複数ある表では、`match` の左に書いた列で探します。
+- ほかの列の条件 (`=`、`<`、`in`、`like`、`is null` など) と `rowid in (...)` は、探す前に当てはめます。返るのは、条件に合う行の中で近い k 件です。
+- ほかの表との JOIN、`offset`。
+- 既定の検索は正確です (取りこぼしなし)。
+
+**書き込み**
+
+- `insert`、`update`、`delete`、`insert or replace`、`insert or ignore`、トランザクション、SAVEPOINT、ROLLBACK。
+- ベクトルは、float32 の blob、文字 `'[0.1, 0.2, ...]'`、または `vec_f32(?)`・`vec_int8(?)`・`vec_bit(?)` で渡します。
+- `alter table ... rename to`、`drop table`。
+
+**関数**
+
+`vec_f32`、`vec_int8`、`vec_bit`、`vec_length`、`vec_to_json`、`vec_normalize`、`vec_slice`、`vec_add`、`vec_sub`、`vec_quantize_int8`、`vec_quantize_binary`、`vec_distance_l2`、`vec_distance_cosine`、`vec_distance_l1`、`vec_distance_hamming`、`vec_version`、`kcivec_version`。
+
+**命令**
+
+命令は、表と同じ名前の列への insert です。
+
+| 命令 | すること |
+|---|---|
+| `insert into docs(docs) values ('save-index')` | 索引をデータベースの隣のファイルに保存します。開き直して最初の検索で、表を読まずに済みます。このファイルは無くても動きます (データベースだけで足ります)。 |
+| `'check-index'` | 保存した索引を表と照らして確かめます。 |
+| `'build-graph'` | 近似の検索のための索引を作って保存します。`'ef=128'` で探す幅を変えます。 |
+| `'build-graph-small'` | 同じものを、小さいファイルで。 |
+| `'drop-index'` | 保存した索引を消します。検索は正確に戻ります。 |
+| `'max-memory=1024'` | この表の索引が使ってよいメモリの上限 (MB)。`0` で上限なし。 |
+
+## メモリ
+
+既定では、表の索引がメモリに取るのは 256 MB まで (行数 × 長さ × 5 バイト) です。それより大きい表は表そのものから答え、答えは同じです。上限は表ごとに `'max-memory=N'` で、既定は環境変数 `KCIVEC_MEMORY` (MB、0 で上限なし) で変えられます。保存した索引は、上限に関係なく使います。
+
+## 普通の表をそのまま探す
+
+ベクトルをすでに普通の表の列に入れているなら、そのまま探せます。データベースには何も足しません。
+
+```sql
+-- docs(id INTEGER PRIMARY KEY, title TEXT, embedding BLOB) があるとして
+SELECT d.title, s.distance
+FROM kcivec_search('docs', 'embedding', ?, 10) AS s
+JOIN docs AS d ON d.rowid = s.rowid
+ORDER BY s.distance;
+
+SELECT rowid, distance FROM kcivec_search('docs', 'embedding', ?, 10, 'cosine');   -- 既定は L2
+```
+
+- 引数は、表・列・問いのベクトル・件数。続けて、必要なら距離 (`'l2'` か `'cosine'`) と rowid の一覧。
+- 列の中身は float32 の blob、int8 の blob、文字 `'[0.1, 0.2, ...]'` のどれか。NULL の行は飛ばします。長さの違うベクトルがあれば誤りにします。
+- 答えは正確です。同じ距離の行は、rowid の小さいほうが先です。
+- `select kcivec_search_memory(1024)` で、この検索のメモリの上限を接続ごとに変えます (MB。`-1` で上限なし、`0` で索引を持たない)。`select kcivec_search_stats()` で、検索が何をしたかが返ります。
+
+6 つめの引数に rowid の一覧を渡すと、その行の中で近い k 件が返ります。
+
+```sql
+SELECT rowid, distance
+FROM kcivec_search('docs', 'embedding', ?, 10, 'l2',
+                   (SELECT json_group_array(id) FROM docs WHERE lang = 'ja' AND year >= 2020));
+```
+
+検索の合間に書き込みがある表は、次の 1 行で、検索のたびに表を全部読み直さずに済みます。
+
+```sql
+SELECT kcivec_follow('docs', 'embedding');      -- 小さい表 docs_embedding_kcivec_log とトリガー 3 つを足します
+SELECT kcivec_unfollow('docs', 'embedding');    -- それを外します
+```
+
+トリガーは普通の SQL なので、`docs` に書く接続はこの拡張を読み込んでいなくてもかまいません。
+
+## 無いもの
+
+- 1 つの表に 5 つ以上のベクトルの列。
+- `vec_each` など、sqlite-vec の表の形の関数。
+- `indexed by rescore(...)` と `diskann(...)`。
+- スマホとブラウザ。
+
+## 動く環境
+
+包みには、Windows (x64)、macOS 11 以降 (Apple silicon と Intel)、glibc 2.28 以降の Linux (x86-64 と ARM64) 向けの拡張が入っています。x86-64 向けは AVX2 のある CPU が要ります。
+
+Python の `sqlite3` が拡張を読み込める (`enable_load_extension` がある) ことが要ります。macOS に最初から入っている Python は読み込めません。Homebrew の Python は読み込めます。
+
+## 作り方と試験
+
+```sh
+# Linux (x86-64)。sqlite3ext.h が見つからなければ、その場所を -I で足す
+gcc -O2 -march=x86-64-v3 -maes -fPIC -shared -I../.. kcivec_sqlite.c ../../kci_vec.c -lpthread -lm -o kcivec.so
+for t in test_kcivec_sqlite.py test_kcivec_sqlite2.py test_kcivec_sqlite3.py test_kcivec_sqlite4.py test_kcivec_sqlite5.py test_kcivec_sqlite6.py test_kcivec_sqlite7.py; do python $t; done
+
+# macOS: SDK の sqlite3ext.h では拡張を作れません。Homebrew の SQLite か sqlite.org のものを使います
+cc -O2 -mcpu=apple-m1 -fPIC -dynamiclib -I../.. -I/opt/homebrew/opt/sqlite/include kcivec_sqlite.c ../../kci_vec.c -lpthread -lm -o kcivec.dylib
+
+# Windows (MinGW-w64)
+gcc -O2 -march=x86-64-v3 -maes -shared -static -static-libgcc -I../.. kcivec_sqlite.c ../../kci_vec.c -o kcivec.dll
+```
+
+試験には NumPy の入った Python が要ります。`compat_vec0.py` には `sqlite-vec` の包みも要ります。
+
+ライセンス: MIT。

@@ -62,6 +62,7 @@ ix.save("my_index", key="合言葉")          # 索引も本文も暗号化し�
 | 消したベクトルを完全に消す | `forget()`。作り直さずに、メモリからも、そのあと保存するファイルからも消える。`delete()` は印を付けるだけ (0.2.38 から) | 実験的 |
 | 正確な答えだけに使う索引 | `build(graph=False)`。グラフを作らないので、作る時間が短い。何も指定しない検索の答えは同じ (0.2.38 から) | 実験的 |
 | PostgreSQL から使う | 拡張 `pg/`。SQL の関数で呼ぶ | 試作 |
+| SQLite から使う | 拡張 `integrations/sqlite/` (`pip install --pre sqlite-kcivec`、`npm install sqlite-kcivec@alpha`)。sqlite-vec と同じ形の SQL で使う仮想表 | 試験版 |
 | いくつものプロセスで索引を共有 | 読み取り専用の像を mmap で開く | 安定 |
 
 方式の系統は、グラフが HNSW、かたまりに分ける方式が ScaNN や faiss fast-scan と同じ「4 ビットの符号と表引き」です。
@@ -217,6 +218,7 @@ SELECT id, score FROM kci_vec_search('docs', '[0.1, ...]'::vector, 10);
 | `clients/node/` | Node.js から使う (実験的。`npm install kci-vec`)。自分のベクトルに番号・本文・付帯情報を付けて入れる (`Store`)、文章のまま入れて意味で探す (`TextIndex`) |
 | `llms.txt` | AI の助手に向けた 1 枚の手引き。場面ごとにどの部品を使うかと、その見本 (`kci-vec guide` で出ます) |
 | `pg/` | PostgreSQL の拡張 |
+| `integrations/sqlite/` | SQLite の拡張 (`sqlite-kcivec`) |
 | `tests/` | 試験 |
 | `docs/quickstart_text_ja.md` | 文章の層の、最初の 10 分 |
 | `docs/API_ja.md` | 使い方の説明書 (Python と C) |

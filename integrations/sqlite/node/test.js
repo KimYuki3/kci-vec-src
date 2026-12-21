@@ -1,0 +1,27 @@
+'use strict';
+// Run from a folder where the package is installed from its tarball: node test.js  (Node 22.13 or later, for node:sqlite)
+const assert = require('assert');
+const { DatabaseSync } = require('node:sqlite');
+const kcivec = require('sqlite-kcivec');
+assert(require.resolve('sqlite-kcivec').includes('node_modules'), 'this test is for the installed package');
+const db = new DatabaseSync(':memory:', { allowExtension: true });
+kcivec.load(db);
+db.exec('create virtual table docs using kcivec(id text primary key, embedding float[4], lang text)');
+const ins = db.prepare('insert into docs(id, embedding, lang) values (?, ?, ?)');
+for (const [id, v, lang] of [['a', [1, 0, 0, 0], 'en'], ['b', [0, 1, 0, 0], 'ja'], ['c', [0.9, 0.1, 0, 0], 'ja']]) ins.run(id, kcivec.serializeFloat32(v), lang);
+const q = kcivec.serializeFloat32(new Float32Array([1, 0, 0, 0]));
+const r1 = db.prepare('select id, distance from docs where embedding match ? and k = 2').all(q);
+const r2 = db.prepare("select id from docs where embedding match ? and lang = 'ja' order by distance limit 1").all(q);
+const r3 = db.prepare("select vec_length(embedding) as n, vec_to_json(embedding) as j, round(vec_distance_l2(embedding, ?), 4) as d from docs where id = 'b'").all(q);
+assert.deepStrictEqual(r1.map((x) => x.id), ['a', 'c']);
+assert.strictEqual(r1[0].distance, 0);
+assert.deepStrictEqual(r2.map((x) => x.id), ['c']);
+assert.deepStrictEqual({ ...r3[0] }, { n: 4, j: '[0.000000,1.000000,0.000000,0.000000]', d: 1.4142 });
+assert.throws(() => db.prepare("select vec_distance_l2('[1,2]', '[1,2,3]')").all());
+console.log(db.prepare('select kcivec_version() as v').get().v, process.platform + '-' + process.arch, 'node', process.version);
+const d2 = new DatabaseSync(':memory:', { allowExtension: true });
+kcivec.load(d2, { vec0: true });
+d2.exec("create virtual table v using vec0(id integer primary key, owner integer partition key, embedding float[2])");
+d2.exec("insert into v values (1, 7, '[1,0]'), (2, 8, '[0,1]')");
+assert.deepStrictEqual(d2.prepare("select id, owner from v where embedding match '[1,0]' and k = 1 and owner = 7").all().map((x) => [x.id, x.owner]), [[1, 7]]);
+console.log('NODE PACKAGE OK');

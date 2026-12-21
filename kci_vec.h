@@ -433,7 +433,10 @@ int kci_vec_search_voted_short(KciVecSearcher *s, const float *query, const floa
  * forget, compact, build*, keep_float, set_float, float_mmap, protect, reserve) returns -1 (compact: the count).
  * An index with a graph (kci_vec_build) takes it into the image, with the quantized graph (kci_vec_build_qg*, its
  * short rows) and the halves (kci_vec_half_floats) if they are there; the attached index then answers
- * kci_vec_search / _search_r / _search_rerank (with kci_vec_searcher_set_qg) as the index it was saved from. An
+ * kci_vec_search / _search_r / _search_rerank (with kci_vec_searcher_set_qg) as the index it was saved from. The
+ * attached index answers kci_vec_search_exact / _filtered as the one it was saved from, and its first search does
+ * not have to read every row first. kci_vec_thaw gives an index kci_vec_insert / kci_vec_forget work on. An
+ * earlier version attaches such an image as an index with no graph and no lists (exact search: the float scan). An
  * image written by this version is read by an earlier one as an image without a graph. The file is for the machine
  * that wrote it (byte order, alignment). */
 int     kci_vec_image_save(const KciVec *v, const char *path);
@@ -448,6 +451,12 @@ KciVec *kci_vec_attach_mem(const void *image, size_t len);
  * rebuilt. Searchers must be recreated. Returns the rows removed (0 = none dead), -1 on error, -2 for a graph
  * index or one without lists (use kci_vec_compact). */
 KciVec *kci_vec_thaw(const KciVec *attached);
+/* kci_vec_attach_ids: gives an attached image the table from ids to rows that attach leaves out for an index with
+ * a graph (one pass over the ids, 12 bytes x up to 4 an id of memory of this process). With it
+ * kci_vec_search_exact_filtered reads only the allowed rows when they are few, and kci_vec_search_exact starts
+ * from the rows the graph finds, as on the index the image was saved from. Returns 0 (made, or already there), -1
+ * (out of memory). */
+int     kci_vec_attach_ids(KciVec *v);
 int64_t kci_vec_squeeze(KciVec *v);
 
 /* Buffers grown later stay protected. Call after build or load. Returns the bits that held for every buffer: 1 =

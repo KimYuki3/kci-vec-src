@@ -1,0 +1,217 @@
+# Release of sqlite-kcivec (integrations/sqlite): the loadable SQLite extension is built on five systems and the tests
+# run on each; one wheel per system and one npm package with the five libraries are made, installed into empty
+# environments and tried; and (only when asked) the wheels are published to PyPI by Trusted Publishing, which also
+# attaches provenance (where and from which commit each file was built).
+#   gh workflow run sqlite-release.yml --ref main                                 build and test only
+#   gh workflow run sqlite-release.yml --ref sqlite-v0.1.0a1 -f publish=true      ... then publish to PyPI
+# The npm package is not published from here: it is the artifact "node-package" (npm publish <the .tgz> --tag alpha).
+# Linux libraries are built in the manylinux_2_28 images (glibc 2.28: RHEL 8, Ubuntu 20.04 and later).
+name: sqlite-release
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: publish the wheels to PyPI after every test passed
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  check:                       # the versions written in four places agree; a publish runs only from the tag of that version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: versions
+        run: |
+          set -eo pipefail
+          cd integrations/sqlite
+          V=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' python/pyproject.toml | sed -n 1p)
+          N=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' node/package.json | sed -n 1p)
+          echo "wheel $V, npm $N"
+          grep -q "__version__ = \"$V\"" python/sqlite_kcivec/__init__.py
+          grep -q "\"$V (" kcivec_sqlite.c
+          test "$(echo "$V" | sed -e 's/a\([0-9][0-9]*\)$/-alpha.\1/' -e 's/b\([0-9][0-9]*\)$/-beta.\1/')" = "$N"
+          if [ "${{ inputs.publish }}" = true ] && [ "$GITHUB_REF" != "refs/tags/sqlite-v$V" ]; then
+            echo "publish runs only from the tag sqlite-v$V, not from $GITHUB_REF"; exit 1
+          fi
+
+  ext:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: {python-version: "3.12"}
+      - name: machine
+        # macOS: the Python of setup-python cannot load SQLite extensions (no enable_load_extension); Homebrew's can
+        run: |
+          uname -a; (gcc --version || cc --version) | head -1
+          if [ "$(uname)" = Darwin ]; then "$(brew --prefix)/bin/python3" -m venv "$RUNNER_TEMP/v"; echo "PY=$RUNNER_TEMP/v/bin/python" >> "$GITHUB_ENV"; PY="$RUNNER_TEMP/v/bin/python"; else echo "PY=python" >> "$GITHUB_ENV"; PY=python; fi
+          $PY -m pip -q install numpy
+          $PY -c "import sqlite3, sys; print(sys.version.split()[0], 'SQLite', sqlite3.sqlite_version, 'extensions', hasattr(sqlite3.Connection, 'enable_load_extension'))"
+      - name: the header of SQLite extensions
+        run: curl -sSfL -o sq.zip https://sqlite.org/2024/sqlite-amalgamation-3470200.zip && python -c "import zipfile; zipfile.ZipFile('sq.zip').extractall('.')" && mv sqlite-amalgamation-3470200 sqh && ls sqh
+      - name: build
+        run: |
+          cd integrations/sqlite
+          # Linux inside the manylinux_2_28 image (glibc 2.28 and later), macOS for 11.0 and later. The tests below run
+          # on the runner itself.
+          case "$(uname)-$(uname -m)" in
+            Darwin-arm64)  export MACOSX_DEPLOYMENT_TARGET=11.0
+                           cc -O2 -mcpu=apple-m1 -fPIC -dynamiclib -I../.. -I../../sqh kcivec_sqlite.c ../../kci_vec.c -lpthread -lm -o kcivec.dylib
+                           echo "KCIVEC_PLAT=macosx_11_0_arm64" >> "$GITHUB_ENV"; echo "NODE_DIR=darwin-arm64" >> "$GITHUB_ENV" ;;
+            Darwin-x86_64) export MACOSX_DEPLOYMENT_TARGET=11.0
+                           cc -O2 -march=x86-64-v3 -maes -fPIC -dynamiclib -I../.. -I../../sqh kcivec_sqlite.c ../../kci_vec.c -lpthread -lm -o kcivec.dylib
+                           echo "KCIVEC_PLAT=macosx_11_0_x86_64" >> "$GITHUB_ENV"; echo "NODE_DIR=darwin-x64" >> "$GITHUB_ENV" ;;
+            Linux-aarch64) docker run --rm -v "$GITHUB_WORKSPACE:/w" quay.io/pypa/manylinux_2_28_aarch64 bash -c "cd /w/integrations/sqlite && gcc --version | head -1 && gcc -O2 -march=armv8-a -fPIC -shared -I../.. -I../../sqh kcivec_sqlite.c ../../kci_vec.c -lpthread -lm -o kcivec.so"
+                           echo "KCIVEC_PLAT=manylinux_2_28_aarch64" >> "$GITHUB_ENV"; echo "NODE_DIR=linux-arm64" >> "$GITHUB_ENV" ;;
+            Linux-x86_64)  docker run --rm -v "$GITHUB_WORKSPACE:/w" quay.io/pypa/manylinux_2_28_x86_64 bash -c "cd /w/integrations/sqlite && gcc --version | head -1 && gcc -O2 -march=x86-64-v3 -maes -fPIC -shared -I../.. -I../../sqh kcivec_sqlite.c ../../kci_vec.c -lpthread -lm -o kcivec.so"
+                           echo "KCIVEC_PLAT=manylinux_2_28_x86_64" >> "$GITHUB_ENV"; echo "NODE_DIR=linux-x64" >> "$GITHUB_ENV" ;;
+            *)             gcc -O2 -march=x86-64-v3 -maes -shared -static -static-libgcc -I../.. -I../../sqh kcivec_sqlite.c ../../kci_vec.c -o kcivec.dll
+                           echo "KCIVEC_PLAT=win_amd64" >> "$GITHUB_ENV"; echo "NODE_DIR=win32-x64" >> "$GITHUB_ENV" ;;
+          esac
+          ls -l kcivec.*
+      - name: tests
+        run: |
+          set -eo pipefail
+          cd integrations/sqlite
+          for t in test_kcivec_sqlite.py test_kcivec_sqlite2.py test_kcivec_sqlite3.py test_kcivec_sqlite4.py test_kcivec_sqlite5.py test_kcivec_sqlite6.py test_kcivec_sqlite7.py; do
+            $PY -u -X faulthandler $t 3000 96
+          done
+          $PY -u -X faulthandler test_kcivec_sqlite2.py 20000 128
+          $PY -u -X faulthandler test_kcivec_sqlite5.py 3000 33
+          $PY -u -X faulthandler test_kcivec_sqlite6.py 2100 2000
+          $PY -u -X faulthandler test_kcivec_sqlite7.py 20000 128
+      - name: the SQL of sqlite-vec's documentation, in both
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'windows-latest'
+        run: |
+          set -eo pipefail
+          cd integrations/sqlite
+          $PY -m pip -q install sqlite-vec
+          $PY -u compat_vec0.py
+      - name: the Python package, installed from its wheel into an empty environment
+        run: |
+          cd integrations/sqlite
+          cp kcivec.dll kcivec.dylib kcivec.so python/sqlite_kcivec/ 2>/dev/null || true
+          cp ../../LICENSE python/LICENSE
+          $PY -m pip -q install build
+          (cd python && $PY -m build --wheel -o dist . > build.log 2>&1 || { tail -20 build.log; exit 1; })
+          ls -l python/dist
+          $PY -m venv "$RUNNER_TEMP/clean"
+          C="$RUNNER_TEMP/clean/bin/python"; [ -x "$C" ] || C="$RUNNER_TEMP/clean/Scripts/python.exe"
+          "$C" -m pip -q install python/dist/*.whl
+          mkdir "$RUNNER_TEMP/run" && cp python/test_package.py "$RUNNER_TEMP/run/" && cd "$RUNNER_TEMP/run" && "$C" test_package.py
+      - name: what the library needs from the system
+        run: |
+          cd integrations/sqlite
+          case "$(uname)" in
+            Linux)  $PY -m pip -q install auditwheel && $PY -m auditwheel show python/dist/*.whl; objdump -T kcivec.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 ;;
+            Darwin) otool -L kcivec.dylib; otool -l kcivec.dylib | grep -A3 LC_BUILD_VERSION | grep -E 'minos|platform' ;;
+            *)      objdump -p kcivec.dll | grep 'DLL Name' ;;
+          esac
+      - name: the library for the Node package
+        run: mkdir -p "lib/$NODE_DIR" && cp integrations/sqlite/kcivec.dll integrations/sqlite/kcivec.dylib integrations/sqlite/kcivec.so "lib/$NODE_DIR/" 2>/dev/null || true; ls -l lib/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.os }}
+          path: integrations/sqlite/python/dist/*.whl
+          retention-days: 30
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lib-${{ matrix.os }}
+          path: lib/
+          retention-days: 30
+  # One Node package with the libraries of every system above; then installed from its tarball and tried on each.
+  node-pack:
+    needs: ext
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with: {pattern: lib-*, path: integrations/sqlite/node/prebuilds, merge-multiple: true}
+      - name: pack
+        run: |
+          cd integrations/sqlite/node && find prebuilds -type f | sort
+          cp ../../../LICENSE LICENSE
+          npm pack && ls -l *.tgz
+      - uses: actions/upload-artifact@v7
+        with: {name: node-package, path: integrations/sqlite/node/*.tgz, retention-days: 30}
+  node-test:
+    needs: node-pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - uses: actions/download-artifact@v7
+        with: {name: node-package, path: pkg}
+      - name: install from the tarball into an empty folder, and try
+        run: |
+          mkdir "$RUNNER_TEMP/n" && cp integrations/sqlite/node/test.js "$RUNNER_TEMP/n/"
+          T="$(ls "$PWD"/pkg/*.tgz)"; cd "$RUNNER_TEMP/n"
+          npm init -y > /dev/null && npm install "$T" > /dev/null && node test.js
+      - name: the same package with better-sqlite3
+        run: |
+          cp integrations/sqlite/node/test_drivers.js "$RUNNER_TEMP/n/" && cd "$RUNNER_TEMP/n"
+          npm install better-sqlite3 > /dev/null && node test_drivers.js better-sqlite3
+      - name: the same package with bun (Linux and Windows; on macOS bun uses the system SQLite, which loads no extensions)
+        if: runner.os != 'macOS'
+        run: |
+          cd "$RUNNER_TEMP/n" && npm install bun > /dev/null && npx bun test_drivers.js bun
+
+  publish:
+    if: ${{ inputs.publish }}
+    needs: [ext, node-test]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/sqlite-kcivec/
+    permissions:
+      id-token: write          # Trusted Publishing: no stored token
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: five wheels, all of this version
+        run: |
+          set -eo pipefail
+          ls -la dist && sha256sum dist/*.whl
+          test "$(ls dist | wc -l)" = 5
+          test "$(ls dist/sqlite_kcivec-"${GITHUB_REF_NAME#sqlite-v}"-*.whl | wc -l)" = 5
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  verify:                      # PyPI shows provenance for every wheel just published
+    if: ${{ inputs.publish }}
+    needs: publish
+    runs-on: ubuntu-24.04
+    steps:
+      - name: provenance on PyPI
+        run: |
+          for i in $(seq 1 20); do
+            N=$(curl -fsS -H 'Accept: application/vnd.pypi.simple.v1+json' https://pypi.org/simple/sqlite-kcivec/ | python3 -c '
+          import json, sys
+          files = json.load(sys.stdin)["files"]
+          print(sum(1 for f in files if f["filename"].startswith(sys.argv[1]) and f.get("provenance")))' "sqlite_kcivec-${GITHUB_REF_NAME#sqlite-v}-") || N=
+            echo "wheels with provenance: ${N:-none}"
+            if [ "$N" = 5 ]; then exit 0; fi
+            sleep 30
+          done
+          exit 1

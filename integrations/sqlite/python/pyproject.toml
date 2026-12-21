@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sqlite-kcivec"
+version = "0.1.0a1"
+description = "Vector search inside SQLite: a loadable extension that takes the SQL of sqlite-vec (float, int8 and bit vectors, exact search by default)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Yukihiro Kimura" }]
+keywords = ["sqlite", "vector", "vector-search", "embeddings", "knn", "sqlite-extension"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C",
+    "Topic :: Database",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+]
+
+[project.urls]
+Homepage = "https://github.com/KimYuki3/kci-vec-src"
+Source = "https://github.com/KimYuki3/kci-vec-src/tree/main/integrations/sqlite"
+
+[tool.setuptools]
+packages = ["sqlite_kcivec"]
+
+[tool.setuptools.package-data]
+sqlite_kcivec = ["*.dll", "*.so", "*.dylib"]

@@ -62,6 +62,7 @@ Bringing your own vectors: see "Usage" below.
 | A vector deleted for good | `forget()`: out of memory and out of every file saved afterwards, without a rebuild. `delete()` only marks it (since 0.2.38) | experimental |
 | An index for exact answers only | `build(graph=False)`: no graph is built, so the build is short; the default search returns the same (since 0.2.38) | experimental |
 | From PostgreSQL | The extension in `pg/`, called through SQL functions | prototype |
+| From SQLite | The extension in `integrations/sqlite/` (`pip install --pre sqlite-kcivec`, `npm install sqlite-kcivec@alpha`): virtual tables that take the SQL of sqlite-vec | alpha |
 | One index shared by several processes | A read-only image opened with mmap | stable |
 
 The families: the graph is HNSW; the partitions use 4-bit codes and table lookup, as ScaNN and faiss fast-scan do.
@@ -218,6 +219,7 @@ One dataset, one machine. Concurrent connections and filtered search were not me
 | `clients/node/` | Node.js (experimental; `npm install kci-vec`): your own vectors with ids, texts and fields (`Store`), or plain texts searched by meaning (`TextIndex`) |
 | `llms.txt` | One page for AI coding assistants: which part for which case, a recipe each (`kci-vec guide` prints it) |
 | `pg/` | The PostgreSQL extension |
+| `integrations/sqlite/` | The SQLite extension (`sqlite-kcivec`) |
 | `tests/` | Tests |
 | `docs/quickstart_text.md` | The first ten minutes with the text layer |
 | `docs/API.md` | The guide (Python and C) |

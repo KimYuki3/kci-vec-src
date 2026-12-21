@@ -1,0 +1,8 @@
+dist/
+build/
+*.egg-info/
+sqlite_kcivec/*.so
+sqlite_kcivec/*.dll
+sqlite_kcivec/*.dylib
+build.log
+LICENSE

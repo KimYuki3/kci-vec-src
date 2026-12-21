@@ -1,0 +1,4 @@
+prebuilds/
+*.tgz
+node_modules/
+LICENSE

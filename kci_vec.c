@@ -1100,6 +1100,7 @@ void kci_vec_free(KciVec *v){
     if(v->img){
         kv_ivf_free(v->ivf); kv_qg_free(v->qg); kv_ql_free(v->ql); kv_vt_free(v->vt); free(v->ipm); free(v->jg); free(v->vhb);
         free(v->lu); free(v->lock);
+        free(v->hkey); free(v->hval);
         if(v->img_mmap) munmap((void*)v->img, v->imglen);
         pthread_mutex_destroy(&v->epmtx);
         free(v); return; }
@@ -5614,9 +5615,11 @@ typedef struct {
     uint64_t qstride, qhdr; double qeta; float qps, pad2;
     uint64_t off[KVG_N], len[KVG_N], total;
 } KvImgG;
+#define KV_IMGF_MAGIC "KCIVIFL1"
+typedef struct { char magic[8]; uint32_t n, nc; float gs, xmax; uint64_t total; } KvImgF;
 
 int kci_vec_image_save(const KciVec *v, const char *path){
-    if(!v || !path || v->vf_mmap || v->so || KV_FLAT(v)) return -1;
+    if(!v || !path || v->vf_mmap || v->so) return -1;
     if(v->tw && v->tw->ntw) return -1;
     if(v->l2 && !v->l2fin) return -1;
     const struct KvIvf *f = v->ivf;
@@ -5624,7 +5627,8 @@ int kci_vec_image_save(const KciVec *v, const char *path){
     memcpy(h.magic, KV_L2C(v) ? KV_IMG_MAGIC2 : KV_IMG_MAGIC, 8);
     h.dim=(uint32_t)v->dim; h.M=(uint32_t)v->M; h.efc=(uint32_t)v->efc; h.count=v->count; h.gs=v->gs;
     const int wg = v->built && v->l0 && v->lu && v->level && v->count>0 && v->gN==v->count;
-    h.flags = (v->vf ? 1u : 0u) | (f ? 2u : 0u) | (v->l2 ? 4u : 0u) | (v->l2==2 ? 8u : 0u) | (wg ? 16u : 0u) | (KV_L2C(v) ? 32u : 0u);
+    const int fl = !wg && !f && KV_FLAT(v) && v->vf && v->keepf;
+    h.flags = (v->vf ? 1u : 0u) | (f ? 2u : 0u) | (v->l2 ? 4u : 0u) | (v->l2==2 ? 8u : 0u) | (wg ? 16u : 0u) | (KV_L2C(v) ? 32u : 0u) | (fl ? 64u : 0u);
     if(v->l2){ h.udim=(uint32_t)v->udim; h.l2p[0]=v->l2s; h.l2p[1]=v->l2lam; h.l2p[2]=v->l2ab; h.l2p[3]=v->l2M2; h.l2p[4]=v->l2me; }
     size_t D=(size_t)v->dim, n=v->count;
     h.len[KVI_VID]=n*sizeof(uint64_t); h.len[KVI_VQ]=n*D; h.len[KVI_VF]= v->vf ? n*D*sizeof(float) : 0; h.len[KVI_DEAD]=n;
@@ -5661,6 +5665,13 @@ int kci_vec_image_save(const KciVec *v, const char *path){
         uint64_t o2=kv_img_al(gbase+sizeof x);
         for(int i=0;i<KVG_N;i++){ x.off[i]=o2; o2=kv_img_al(o2+x.len[i]); }
         x.total=o2;
+    }
+    KvImgF y; memset(&y, 0, sizeof y); uint64_t yeo=0, yco=0;
+    const struct KvSure *su = fl ? kv_sure_get((KciVec*)v, 0) : NULL;         /* made now if no search has made it yet */
+    if(fl){
+        memcpy(y.magic, KV_IMGF_MAGIC, 8);
+        if(su){ y.n=su->n; y.nc=su->nc; y.gs=su->gs; y.xmax=su->xmax; }
+        yeo=kv_img_al(gbase+sizeof y); yco=kv_img_al(yeo+(uint64_t)y.n*sizeof(float)); y.total=kv_img_al(yco+(uint64_t)y.nc*sizeof(KvSureC));
     }
     char tmp[1100]; if(snprintf(tmp,sizeof tmp,"%s.tmp",path) >= (int)sizeof tmp) return -1;
     FILE *fp=kv_fopen(tmp,"wb"); if(!fp) return -1;
@@ -5703,11 +5714,17 @@ int kci_vec_image_save(const KciVec *v, const char *path){
         if(x.len[KVG_VH]){ KVI_PAD(x.off[KVG_VH]); KVI_PUT(v->vh, n*KV_VH_RB(v)); if(v->vhb) KVI_PUT(v->vhb, 2*D*sizeof(float)); }
         KVI_PAD(x.total);
     }
+    if(fl){
+        KVI_PAD(gbase); KVI_PUT(&y, sizeof y);
+        KVI_PAD(yeo); if(y.n) KVI_PUT(su->e, (size_t)y.n*sizeof(float));
+        KVI_PAD(yco); if(y.nc) KVI_PUT(su->cl, (size_t)y.nc*sizeof(KvSureC));
+        KVI_PAD(y.total);
+    }
 #undef KVI_PUT
 #undef KVI_PAD
     if(kv_sync_file(fp)!=0) ok=0;
     fclose(fp);
-    if(ok && pos==(wg ? x.total : tail0) && kv_replace_file(tmp, path)==0) return 0;
+    if(ok && pos==(wg ? x.total : fl ? y.total : tail0) && kv_replace_file(tmp, path)==0) return 0;
     kv_remove(tmp); return -1;
 }
 
@@ -5840,6 +5857,29 @@ KciVec *kci_vec_attach_mem(const void *image, size_t len){
         if(tail>len-h.total || len-h.total-tail<KV_IMG_AL){ kci_vec_free(v); return NULL; }   /* room for the next 64-byte offset, no sum that can wrap */
         uint64_t gbase=kv_img_al(h.total+tail);
         if(kv_img_graph(v, p, len, gbase)!=0){ kci_vec_free(v); return NULL; } }
+    if(h.flags&64){
+        const uint64_t tail=KV_MEANBYTES(v); KvImgF y; int ok = !(h.flags&18u) && (h.flags&1) && n>0;
+        ok = ok && tail<=len-h.total && len-h.total-tail>=KV_IMG_AL;
+        const uint64_t fb = ok ? kv_img_al(h.total+tail) : 0;
+        ok = ok && fb<=len && len-fb>=sizeof y;
+        if(ok){ memcpy(&y, p+fb, sizeof y); ok = memcmp(y.magic, KV_IMGF_MAGIC, 8)==0 && y.total<=len && y.total>=fb+sizeof y && (y.n==0 || y.n==n); }
+        if(ok && y.n){                              /* the file is plain and unsigned: every value is looked at */
+            const uint64_t eo=kv_img_al(fb+sizeof y), eb=(uint64_t)n*sizeof(float), cb=(uint64_t)y.nc*sizeof(KvSureC);
+            ok = eo<=y.total && eb<=y.total-eo;
+            const uint64_t co = ok ? kv_img_al(eo+eb) : 0;
+            ok = ok && co<=y.total && cb<=y.total-co && y.nc<=n && y.gs==v->gs && isfinite(y.xmax) && y.xmax>=0;
+            struct KvSure *u = ok ? malloc(sizeof(struct KvSure)+(size_t)eb) : NULL; ok = ok && u!=NULL;
+            if(ok){ u->n=(uint32_t)n; u->cap=(uint32_t)n; u->gs=y.gs; u->xmax=y.xmax; memcpy(&u->xbits, &y.xmax, 4); u->nc=0; u->cl=NULL;
+                memcpy(u->e, p+eo, (size_t)eb);
+                for(size_t i=0;i<n && ok;i++) ok = isfinite(u->e[i]) && u->e[i]>=0;
+                if(ok && y.nc){ u->cl=malloc((size_t)cb); ok = u->cl!=NULL;
+                    if(ok){ memcpy(u->cl, p+co, (size_t)cb); u->nc=y.nc; }
+                    for(uint32_t i=0;i<y.nc && ok;i++) ok = u->cl[i].row<n && u->cl[i].d>=0 && (size_t)u->cl[i].d<D && isfinite(u->cl[i].rd) && isfinite(u->cl[i].e2) && u->cl[i].e2>=0; }
+                if(ok) v->sure=u; else { free(u->cl); free(u); } }
+        }
+        if(ok){ uint32_t bits=1; while((1u<<bits) < (uint32_t)n*2u) bits++; ok = h_rebuild(v, bits)==0; }   /* ids to rows: for kci_vec_search_exact_filtered with few ids */
+        if(!ok){ kci_vec_free(v); return NULL; }
+        v->flatn=(uint32_t)n; }
     return v;
 }
 
@@ -5868,6 +5908,12 @@ static void kv_block_copy(const struct KvIvf *f, uint8_t *dst, uint32_t dj, cons
     }
 }
 
+int kci_vec_attach_ids(KciVec *v){
+    if(!v) return -1;
+    if(v->hval || v->count==0) return 0;
+    uint32_t bits=1; while((1u<<bits) < v->count*2u) bits++;
+    return h_rebuild(v, bits)==0 ? 0 : -1;
+}
 KciVec *kci_vec_thaw(const KciVec *a){
     if(!a || !a->img) return NULL;
     size_t D=(size_t)a->dim, n=a->count;
@@ -5911,6 +5957,7 @@ KciVec *kci_vec_thaw(const KciVec *a){
     }
     if(ok){ uint32_t bits=1; while((1u<<bits) < v->count*2u) bits++; ok = h_rebuild(v, bits)==0; }
     if(!ok){ kci_vec_free(v); return NULL; }
+    if(KV_FLAT(a)) v->flatn=v->count;
     return v;
 }
 
