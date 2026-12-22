@@ -2,7 +2,7 @@
 
 Vector search inside SQLite. A loadable extension that takes the SQL of [sqlite-vec](https://github.com/asg017/sqlite-vec), built on [KCI-Vec](https://github.com/KimYuki3/kci-vec-src).
 
-Alpha: the first public version. The file format and the SQL may still change.
+Alpha. The file format and the SQL may still change.
 
 ```
 npm install sqlite-kcivec@alpha
@@ -45,6 +45,7 @@ With `vec0: true` the connection takes `using vec0(...)` as a kcivec table. The 
 - The search is exact by default. An approximate search is one command away: `insert into docs(docs) values ('build-graph')`.
 - `kcivec_search('table', 'column', ?, 10)` searches the vectors of an ordinary table, with no virtual table.
 - Everything lives in the database file. An index saved next to it (`'save-index'`) is optional.
+- `'forget=on'`: a deleted row leaves nothing behind. `select kcivec_key(?)`: the saved index file is encrypted and checked for changes.
 
 ## Systems
 

@@ -2,7 +2,7 @@
 
 SQLite の中でベクトル検索をする拡張です。[KCI-Vec](../../README_ja.md) の上に作ってあり、[sqlite-vec](https://github.com/asg017/sqlite-vec) と同じ形の SQL で使えます。
 
-試験版 (0.1.0a1): 最初の公開の版です。ファイルの形と SQL は、まだ変わることがあります。
+試験版 (0.1.0a2) です。ファイルの形と SQL は、まだ変わることがあります。
 
 [English](README.md)
 
@@ -127,7 +127,40 @@ insert into docs2(rowid, embedding) select rowid, embedding from docs;
 | `'build-graph'` | 近似の検索のための索引を作って保存します。`'ef=128'` で探す幅を変えます。 |
 | `'build-graph-small'` | 同じものを、小さいファイルで。 |
 | `'drop-index'` | 保存した索引を消します。検索は正確に戻ります。 |
+| `'forget=on'`、`'forget=off'` | 消した行を何も残さない ([完全に消す](#完全に消す))。 |
+| `select kcivec_key(?)` | この接続が保存する索引のファイルの鍵 ([暗号化](#暗号化))。 |
 | `'max-memory=1024'` | この表の索引が使ってよいメモリの上限 (MB)。`0` で上限なし。 |
+
+## 完全に消す
+
+`DELETE` は、表の中のその行のベクトルをゼロで上書きします。それでも行が残りうる場所が 2 つあります。その行があるうちに保存した索引のファイルと、データベースのページです。ページには、ほかの列の古いバイトが残り、その行の古い写し (ベクトルを含む) が残っていることもあります。`'forget=on'` はこの 2 つをふさぎます。
+
+```sql
+create virtual table docs using kcivec(id text primary key, embedding float[768], note text);
+insert into docs(docs) values ('forget=on');      -- 1 回だけ、行を入れる前に。データベースに残る設定
+...
+delete from docs where id = 'a';                  -- COMMIT のあと、この行はデータベースのファイルにもその隣にも残らない
+```
+
+- この表に書く接続は、どれもそのデータベースの SQLite の `secure_delete` を有効にします。ほかの列とキーも上書きされます。
+- 行を消した、またはベクトルを置き換えた COMMIT は、保存した索引を取り除きます。`'save-index'` か `'build-graph'` をもう一度打つまで、検索は正確な検索になります。INSERT では索引はそのままです。
+- WAL モードでは、`pragma wal_checkpoint(truncate)` のあとに古いページが無くなります。
+- すでに行がある表で有効にしたときは、`VACUUM` を 1 回流します (SQLite が前の行の写しをページに残していることがあるため)。
+- 範囲は、このデータベースが書くファイルです。バックアップ、前に取った写し、消したファイルの跡としてディスクに残るものは範囲の外です。
+
+## 暗号化
+
+ベクトルとほかの列はデータベースのファイルの中にあるので、データベースを暗号化するものがそのまま暗号化します。sqlite-kcivec は、ほかの拡張と同じように SQLCipher に読み込めます。データベースのファイルの外にあるのは、保存した索引 (`'save-index'`、`'build-graph'`) です。これはデータベースの隣のファイルです。接続に鍵を渡すと、このファイルも暗号化されます。
+
+```python
+db.execute("select kcivec_key(?)", (passphrase,))           # この接続だけ。鍵はメモリの中だけに置く
+db.execute("insert into docs(docs) values ('build-graph')")   # 索引のファイルは暗号化して書かれる
+```
+
+- ファイルは AES-256-CTR で書き、ファイル全体に AES-256-CMAC のタグを付けます。鍵は、渡されたものから PBKDF2-HMAC-SHA256 で作ります。
+- 鍵を持つ接続は、ファイルを自分のメモリに読み込みます (プロセスの間で共有されません。`max-memory` の上限はかかりません)。1 ビットでも書き換えられたファイルは断ります。そのときの検索は表を読み、`'check-index'` が知らせます。
+- 鍵のない接続、別の鍵の接続は、表を読んで正確に探します。暗号化した索引の上に、平文の索引を保存することはできません (`'drop-index'` で解けます)。
+- SQLCipher (またはほかの暗号化つきの SQLite) を使わないとき、データベースのファイルそのものは平文のままです。`kcivec_key` が守るのは索引のファイルだけです。
 
 ## メモリ
 
@@ -175,6 +208,10 @@ SELECT kcivec_unfollow('docs', 'embedding');    -- それを外します
 - `vec_each` など、sqlite-vec の表の形の関数。
 - `indexed by rescore(...)` と `diskann(...)`。
 - スマホとブラウザ。
+
+## SQLite を通さずに使う
+
+sqlite-kcivec は [KCI-Vec](../../README_ja.md) の上に作ってあります。KCI-Vec は C の 1 ファイルでできた、依存のないベクトルの索引です。SQLite を通さずに、Python (`pip install kci-vec`)、Node.js (`npm install kci-vec`)、C から直接使えます。詳しくは KCI-Vec の README にあります。
 
 ## 動く環境
 

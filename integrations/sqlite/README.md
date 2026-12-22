@@ -2,7 +2,7 @@
 
 Vector search inside SQLite. A loadable extension built on [KCI-Vec](../../README.md) that takes the SQL of [sqlite-vec](https://github.com/asg017/sqlite-vec).
 
-Alpha (0.1.0a1): the first public version. The file format and the SQL may still change.
+Alpha (0.1.0a2). The file format and the SQL may still change.
 
 [日本語](README_ja.md)
 
@@ -127,7 +127,40 @@ A command is an insert into the column that has the table's name.
 | `'build-graph'` | Builds an index for approximate search and saves it. `'ef=128'` sets how wide it searches. |
 | `'build-graph-small'` | The same with a smaller file. |
 | `'drop-index'` | Removes the saved index; searches are exact again. |
+| `'forget=on'`, `'forget=off'` | Deleted rows leave nothing behind ([Deleting for good](#deleting-for-good)). |
+| `select kcivec_key(?)` | A key for this connection's saved index files ([Encryption](#encryption)). |
 | `'max-memory=1024'` | The most memory (MB) this table's index may take; `0` for no limit. |
+
+## Deleting for good
+
+A `DELETE` writes zeros over the row's vector in the table. The row can still be found in two places: a saved index file made while the row was there, and the pages of the database, where SQLite leaves the old bytes of the row's other columns and may leave an older copy of the row, its vector included. `'forget=on'` closes both:
+
+```sql
+create virtual table docs using kcivec(id text primary key, embedding float[768], note text);
+insert into docs(docs) values ('forget=on');      -- once, before the rows; kept in the database
+...
+delete from docs where id = 'a';                  -- after COMMIT nothing of the row is in the database file or next to it
+```
+
+- Every connection that writes to the table turns on SQLite's `secure_delete` for the database, so the row's other columns and its key are overwritten too.
+- A commit that deleted a row or replaced a vector removes the saved index; searches are exact until `'save-index'` or `'build-graph'` is given again. Inserts leave it in place.
+- In WAL mode the old pages are gone after `pragma wal_checkpoint(truncate)`.
+- Turned on for a table that already has rows: run `VACUUM` once, since SQLite may have left copies of earlier rows in its pages.
+- This covers the files this database writes. Backups, copies made earlier and what the disk keeps of removed files are outside it.
+
+## Encryption
+
+The vectors and the other columns are in the database file, so what encrypts the database encrypts them: sqlite-kcivec loads into SQLCipher like any extension. What is not in the database file is a saved index (`'save-index'`, `'build-graph'`): it is a file next to the database. Give the connection a key and that file is encrypted too:
+
+```python
+db.execute("select kcivec_key(?)", (passphrase,))           # for this connection; kept in memory only
+db.execute("insert into docs(docs) values ('build-graph')")   # the index file is written encrypted
+```
+
+- The file is written with AES-256-CTR and an AES-256-CMAC tag over the whole file; the key comes from what you give by PBKDF2-HMAC-SHA256.
+- A connection with the key reads the file into its own memory (it is not shared between processes, and `max-memory` does not hold it back). A file that was changed, even by one bit, is refused: the search then reads the table, and `'check-index'` reports it.
+- A connection without the key, or with another one, searches the table exactly. It cannot save a plain index over an encrypted one; `'drop-index'` ends that.
+- Without SQLCipher (or another encrypting SQLite) the database file itself stays plain: `kcivec_key` covers the index file only.
 
 ## Memory
 
@@ -175,6 +208,10 @@ The triggers are plain SQL, so connections that write to `docs` do not need the 
 - `vec_each` and the other table functions of sqlite-vec.
 - `indexed by rescore(...)` and `diskann(...)`.
 - Phones and browsers.
+
+## Without SQLite
+
+sqlite-kcivec is built on [KCI-Vec](../../README.md), a vector index in one C file with no dependencies. The index can be used directly, without SQLite: from Python (`pip install kci-vec`), from Node.js (`npm install kci-vec`) or from C. Its README has the details.
 
 ## Systems
 

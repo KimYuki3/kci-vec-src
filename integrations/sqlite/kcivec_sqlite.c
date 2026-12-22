@@ -26,6 +26,9 @@ SQLITE_EXTENSION_INIT1
 #define SQLITE_INDEX_CONSTRAINT_LIMIT 73
 #define SQLITE_INDEX_CONSTRAINT_OFFSET 74
 #endif
+#ifndef SQLITE_DIRECTONLY
+#define SQLITE_DIRECTONLY 0x000080000
+#endif
 #define MAXMETA 16
 #define MAXSUB 3             /* vector columns after the first */
 #ifndef CHUNK_BYTES
@@ -63,6 +66,8 @@ typedef struct {
     int built;               /* ix has rows and is ready for the exact search */
     int nofloat;
     int attached;
+    char *enc_bad; int enc_bad_gen;
+    int loaded;
     int wrote;               /* this connection wrote to the table in the open transaction */
     sqlite3_int64 ver;       /* the version of the table the index stands for */
     int tail_known, tail_dirty, tail_n;
@@ -87,6 +92,8 @@ typedef struct {
     KciVecSearcher *sr;      /* for the graph search; made at the first one, dropped with the index and after a delete */
     int ef;                  /* the width of the graph search: the command 'ef=N', else KCIVEC_EF, else 128 */
     double maxmb;            /* < 0: not read yet */
+    int forget;              /* -1: not read yet */
+    int purge;               /* this transaction took a vector out or replaced one */
     char *chg;               /* "schema"."name_changes" */
     sqlite3_stmt *logi;
     int log_known, logging, log_fail;   /* per transaction: is there a saved index to keep the log for */
@@ -216,7 +223,7 @@ static int read_vec(Tab *t, sqlite3_value *val, float *out) {
 static void drop_index(Tab *t) {
     if (t->sr) { kci_vec_searcher_free(t->sr); t->sr = NULL; }
     if (t->ix) kci_vec_free(t->ix);
-    t->ix = NULL; t->dirty = 0; t->built = 0; t->attached = 0; t->nofloat = 0;
+    t->ix = NULL; t->dirty = 0; t->built = 0; t->attached = 0; t->loaded = 0; t->nofloat = 0;
     t->delta = 0; t->dl_stale = 0; t->dl_n = t->dl_nl = 0;
     sqlite3_free(t->att_end); sqlite3_free(t->dl_ids); sqlite3_free(t->dl_live); sqlite3_free(t->dl_vf);
     t->att_end = NULL; t->dl_ids = t->dl_live = NULL; t->dl_vf = NULL;
@@ -253,6 +260,7 @@ static char *info_text(Tab *t, const char *key) {            /* sqlite3_free the
     sqlite3_finalize(st);
     return out;
 }
+static int info_text_has(Tab *t, const char *key) { char *v = info_text(t, key); int has = v != NULL; sqlite3_free(v); return has; }
 static int info_exec(Tab *t, const char *fmt, const char *a, sqlite3_int64 b) {
     char *sql = sqlite3_mprintf(fmt, t->info, a, b);
     int rc = sql ? sqlite3_exec(t->db, sql, NULL, NULL, NULL) : SQLITE_NOMEM;
@@ -543,6 +551,31 @@ KCIVEC_HOT static float dist_bit(const unsigned char *a, const unsigned char *b,
     for (; i < n; i++) s += (unsigned)__builtin_popcount((unsigned)(a[i] ^ b[i]));
     return sqrtf((float)s);
 }
+typedef struct Conn { sqlite3 *db; unsigned char *key; int n; int gen; struct Conn *next; } Conn;   /* gen: counts the calls of kcivec_key */
+static Conn *g_conn;
+static pthread_mutex_t g_conn_mu = PTHREAD_MUTEX_INITIALIZER;
+static sqlite3_int64 g_ix[3];    /* counted for the tests: saved indexes mapped, read with a key, refused with a key */
+static void conn_free(void *p) {
+    Conn *c = p, **q;
+    pthread_mutex_lock(&g_conn_mu);
+    for (q = &g_conn; *q; q = &(*q)->next) if (*q == c) { *q = c->next; break; }
+    pthread_mutex_unlock(&g_conn_mu);
+    if (c->key) { memset(c->key, 0, (size_t)c->n); sqlite3_free(c->key); }
+    sqlite3_free(c);
+}
+/* A copy of the key of db (sqlite3_free it after zeroing); NULL when none is set. */
+static unsigned char *conn_key2(sqlite3 *db, int *n, int *gen) {
+    Conn *c;
+    unsigned char *out = NULL;
+    pthread_mutex_lock(&g_conn_mu);
+    for (c = g_conn; c; c = c->next) if (c->db == db) break;
+    if (c && gen) *gen = c->gen;
+    if (c && c->key && c->n > 0 && (out = sqlite3_malloc(c->n)) != NULL) { memcpy(out, c->key, (size_t)c->n); *n = c->n; }
+    pthread_mutex_unlock(&g_conn_mu);
+    return out;
+}
+static unsigned char *conn_key(sqlite3 *db, int *n) { return conn_key2(db, n, NULL); }
+static void key_done(unsigned char *k, int n) { if (k) { memset(k, 0, (size_t)n); sqlite3_free(k); } }
 static sqlite3_int64 g_sk[4];   /* counted for the tests: copies made, searches by a copy, rows read for them, searches that read the table after all */
 static void sk_count(int i, sqlite3_int64 n) { __atomic_fetch_add(&g_sk[i], n, __ATOMIC_RELAXED); }
 static void sk_free(Tab *t) {
@@ -868,11 +901,22 @@ static int ensure_index(Tab *t, int *scan) {
         if (path && one_int(t, "SELECT value FROM %s WHERE key = 'saved_size'", t->info, &want) == SQLITE_OK && want > 0 &&
             (file_sum(path, 0, &have, NULL) != 0 || have != want)) { sqlite3_free(path); path = NULL; }   /* not the file that was saved */
         if (path) {
-            KciVec *v = kci_vec_attach(path);
+            sqlite3_int64 enc = 0;
+            KciVec *v;
+            int isl = 0;
+            if (one_int(t, "SELECT value FROM %s WHERE key = 'saved_enc'", t->info, &enc) == SQLITE_OK && enc == 1) {
+                int kn = 0, kg = 0;
+                unsigned char *key = conn_key2(t->db, &kn, &kg);   /* no key: as with no saved index */
+                const int tried = key && t->enc_bad && t->enc_bad_gen == kg && !strcmp(t->enc_bad, path);
+                v = key && !tried ? kci_vec_load_ex(path, key, kn, KCI_VEC_LOAD_AUTH_ONLY) : NULL;
+                if (key && !tried) __atomic_fetch_add(&g_ix[v ? 1 : 2], 1, __ATOMIC_RELAXED);
+                if (key && !tried && !v) { sqlite3_free(t->enc_bad); t->enc_bad = sqlite3_mprintf("%s", path); t->enc_bad_gen = kg; }
+                key_done(key, kn); isl = 1;
+            } else { v = kci_vec_attach(path); if (v) __atomic_fetch_add(&g_ix[0], 1, __ATOMIC_RELAXED); }
             if (v && one_int(t, logd ? "SELECT value FROM %s WHERE key = 'saved_count'" : "SELECT count(*) FROM %s", logd ? t->info : t->rows, &cnt) == SQLITE_OK &&
                 kci_vec_dim(v) == t->dim && kci_vec_is_l2(v) == t->l2 && (sqlite3_int64)kci_vec_count(v) == cnt && cnt > 0) {
                 if (kci_vec_is_built(v) == 1) kci_vec_attach_ids(v);
-                t->ix = v; t->built = 1; t->attached = 1; t->ver = ver; t->nofloat = !kci_vec_has_floats(v);
+                t->ix = v; t->built = 1; t->attached = 1; t->loaded = isl; t->ver = ver; t->nofloat = !kci_vec_has_floats(v);
                 rc = SQLITE_OK;
                 if (logd) { t->delta = 1; t->att_end = info_text(t, "saved_file"); rc = t->att_end ? delta_load(t) : SQLITE_NOMEM; }
                 sqlite3_free(path);
@@ -959,6 +1003,7 @@ static void fin_all(Tab *t) {
 }
 static void tab_free(Tab *t) {
     int i;
+    sqlite3_free(t->enc_bad); t->enc_bad = NULL;
     for (i = 0; i < t->nsub; i++) if (t->sub[i]) tab_free((Tab *)t->sub[i]);
     sk_free(t);
     fin_all(t);
@@ -1011,7 +1056,7 @@ static int tab_init(sqlite3 *db, void *aux, int argc, const char *const *argv, s
     if (!t) return SQLITE_NOMEM;
     memset(t, 0, sizeof(*t));
     if (!is_sub) sqlite3_vtab_config(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
-    t->maxmb = -1; t->is_sub = is_sub;
+    t->maxmb = -1; t->forget = -1; t->is_sub = is_sub;
     t->db = db; t->pk = pk; t->dim = dim; t->l2 = strstr(spec, "distance_metric=cosine") ? 0 : 1;
     t->i8 = i8 == 1; t->bit = i8 == 2; t->vb = i8 == 1 ? dim : i8 == 2 ? dim / 8 : dim * 4;
     t->chunk = CHUNK_BYTES / t->vb > 0 ? CHUNK_BYTES / t->vb : 1;
@@ -1125,6 +1170,7 @@ static int x_create(sqlite3 *db, void *aux, int argc, const char *const *argv, s
 static int x_connect(sqlite3 *db, void *aux, int argc, const char *const *argv, sqlite3_vtab **out, char **err) { return tab_init(db, aux, argc, argv, out, err, 0); }
 static int x_disconnect(sqlite3_vtab *vt) { tab_free((Tab *)vt); return SQLITE_OK; }
 
+static int forget_is_on(Tab *t);
 static void remove_saved(Tab *t) {
     char *path = saved_path(t);
     if (path) { remove(path); sqlite3_free(path); }
@@ -1134,6 +1180,7 @@ static int x_destroy(sqlite3_vtab *vt) {
     char *sql;
     int rc;
     for (rc = 0; rc < t->nsub; rc++) if (t->sub[rc]) { x_destroy((sqlite3_vtab *)t->sub[rc]); t->sub[rc] = NULL; }
+    forget_is_on(t);
     fin_all(t);
     drop_index(t);
     remove_saved(t);
@@ -1703,6 +1750,7 @@ static int x_column(sqlite3_vtab_cursor *vc, sqlite3_context *ctx, int col) {
 static void own_copy(Tab *t) {                               /* the saved image is read-only: change a copy of it */
     KciVec *w;
     if (!t->ix || !t->attached) return;
+    if (t->loaded) { t->attached = 0; t->loaded = 0; return; }   /* read from an encrypted file: already this connection's own */
     w = kci_vec_thaw(t->ix);
     if (t->sr) { kci_vec_searcher_free(t->sr); t->sr = NULL; }
     kci_vec_free(t->ix);
@@ -1720,6 +1768,7 @@ static void log_change(Tab *t, sqlite3_int64 id) {
     t->dl_stale = 1;
 }
 static void follow_delete(Tab *t, sqlite3_int64 id) {
+    if (forget_is_on(t)) t->purge = 1;
     log_change(t, id);
     if (t->delta) return;                                    /* the mapped index stays as it is: the log says what changed */
     own_copy(t);
@@ -1733,16 +1782,82 @@ static void follow_insert(Tab *t, sqlite3_int64 id, const float *v) {
     if (t->ix && !t->dirty && (!t->built || kci_vec_insert(t->ix, (uint64_t)id, v) < 0)) t->dirty = 1;
 }
 
+/* The saved index goes: the one in memory, the file, the log of changes, what <name>_info says of it. */
+static int drop_saved(Tab *t) {
+    drop_index(t);
+    remove_saved(t);
+    t->logging = 0; t->log_known = 1;
+    sqlite3_finalize(t->logi); t->logi = NULL;
+    { char *sql = sqlite3_mprintf("DELETE FROM %s", t->chg); if (sql) sqlite3_exec(t->db, sql, NULL, NULL, NULL); sqlite3_free(sql); }
+    return info_exec(t, "DELETE FROM %s WHERE key IN ('saved_version', 'saved_file', 'saved_size', 'saved_sum', 'saved_log', 'saved_count', 'saved_kind', 'saved_enc')", NULL, 0);
+}
+static void forget_left(Tab *t) {
+    sqlite3_stmt *st = NULL;
+    const char *file = sqlite3_db_filename(t->db, t->schema);
+    char *sql = sqlite3_mprintf("SELECT key FROM %s WHERE key LIKE 'left:%%'", t->info);
+    sqlite3_str *gone = sqlite3_str_new(t->db);
+    char *g;
+    if (sql && file && file[0] && sqlite3_prepare_v2(t->db, sql, -1, &st, NULL) == SQLITE_OK)
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *k = (const char *)sqlite3_column_text(st, 0);
+            char *path = k ? sqlite3_mprintf("%s%s", file, k + 5) : NULL;
+            FILE *f;
+            if (!path) continue;
+            remove(path);
+            f = fopen(path, "rb");
+            if (f) fclose(f); else sqlite3_str_appendf(gone, "DELETE FROM %s WHERE key = %Q;", t->info, k);
+            sqlite3_free(path);
+        }
+    sqlite3_finalize(st); sqlite3_free(sql);
+    g = sqlite3_str_finish(gone);
+    if (g) sqlite3_exec(t->db, g, NULL, NULL, NULL);
+    sqlite3_free(g);
+}
+/* Is 'forget=on' set for this table? The first answer of a connection also turns secure_delete on when it is. */
+static int forget_is_on(Tab *t) {
+    if (t->forget < 0) {
+        sqlite3_int64 v = 0;
+        t->forget = one_int(t, "SELECT coalesce((SELECT value FROM %s WHERE key = 'forget'), 0)", t->info, &v) == SQLITE_OK && v == 1;
+        if (t->forget) {
+            char *sql = sqlite3_mprintf("PRAGMA \"%w\".secure_delete = ON", t->schema);
+            if (sql) sqlite3_exec(t->db, sql, NULL, NULL, NULL);
+            sqlite3_free(sql);
+        }
+    }
+    return t->forget;
+}
+/* The saved index holds a vector that has to go: take the index away, and keep the name of a file that would not go. */
+static int forget_saved(Tab *t) {
+    char *end = info_text(t, "saved_file"), *path = saved_path(t);
+    int rc;
+    FILE *f;
+    forget_left(t);
+    rc = drop_saved(t);
+    if (rc == SQLITE_OK && path && end && end[0] == '-' && (f = fopen(path, "rb")) != NULL) {
+        char *key = sqlite3_mprintf("left:%s", end);
+        fclose(f);
+        rc = key ? info_exec(t, "INSERT OR REPLACE INTO %s VALUES (%Q, 1)", key, 0) : SQLITE_NOMEM;
+        sqlite3_free(key);
+    }
+    sqlite3_free(end); sqlite3_free(path);
+    return rc;
+}
+
 /* INSERT INTO t(t) VALUES ('save-index' | 'drop-index') */
 static int command(Tab *t, const char *cmd) {
     int rc;
-    if (!strcmp(cmd, "drop-index")) {
-        drop_index(t);
-        remove_saved(t);
-        t->logging = 0; t->log_known = 1;
-        sqlite3_finalize(t->logi); t->logi = NULL;
-        { char *sql = sqlite3_mprintf("DELETE FROM %s", t->chg); if (sql) sqlite3_exec(t->db, sql, NULL, NULL, NULL); sqlite3_free(sql); }
-        return info_exec(t, "DELETE FROM %s WHERE key IN ('saved_version', 'saved_file', 'saved_size', 'saved_sum', 'saved_log', 'saved_count', 'saved_kind')", NULL, 0);
+    if (!strcmp(cmd, "drop-index")) { rc = drop_saved(t); return rc == SQLITE_OK ? info_exec(t, "DELETE FROM %s WHERE key = 'index_key'", NULL, 0) : rc; }
+    if (!strcmp(cmd, "forget=on") || !strcmp(cmd, "forget=off")) {
+        const int on = cmd[8] == 'n';
+        sqlite3_int64 nlog = 0;
+        rc = info_exec(t, "INSERT OR REPLACE INTO %s VALUES ('forget', %.0s%lld)", "", on);
+        if (rc != SQLITE_OK) return rc;
+        t->forget = -1;
+        if (!on) { t->forget = 0; return SQLITE_OK; }        /* secure_delete stays as it is for this connection */
+        forget_is_on(t);
+        if (one_int(t, "SELECT count(*) FROM %s", t->chg, &nlog) == SQLITE_OK && nlog > 0) return forget_saved(t);
+        forget_left(t);
+        return SQLITE_OK;
     }
     if (!strncmp(cmd, "max-memory=", 11)) {
         double mb = atof(cmd + 11);
@@ -1762,7 +1877,9 @@ static int command(Tab *t, const char *cmd) {
         sqlite3_int64 kind = 0, nlog = 0;
         const char *file = sqlite3_db_filename(t->db, t->schema);
         sqlite3_uint64 stamp, sum = 0;
-        sqlite3_int64 size = 0;
+        sqlite3_int64 size = 0, was = 0;
+        unsigned char *key;
+        int kn = 0;
         char *path, *end;
         if (t->wrote) return tab_err(t, "save-index: commit the changes to the table first");
         if (!file || !file[0]) return tab_err(t, "save-index needs a database that is a file");
@@ -1782,11 +1899,21 @@ static int command(Tab *t, const char *cmd) {
         end = sqlite3_mprintf("-kcivec-%s-%016llx.idx", t->name, (unsigned long long)stamp);
         path = end ? sqlite3_mprintf("%s%s", file, end) : NULL;
         if (!path) { sqlite3_free(end); return SQLITE_NOMEM; }
-        if (kci_vec_image_save(t->ix, path) != 0 || file_sum(path, 1, &size, &sum) != 0) {
+        key = conn_key(t->db, &kn);
+        if (!key && one_int(t, "SELECT value FROM %s WHERE key = 'index_key'", t->info, &was) == SQLITE_OK && was == 1) {
+            sqlite3_free(path); sqlite3_free(end);
+            return tab_err(t, "save-index: this table's index is saved with a key: give it with kcivec_key() first ('drop-index' ends that)");
+        }
+        was = key != NULL;
+        rc = key ? kci_vec_save(t->ix, path, key, kn) : kci_vec_image_save(t->ix, path);
+        key_done(key, kn);
+        if (rc != 0 || file_sum(path, 1, &size, &sum) != 0) {
             remove(path); sqlite3_free(path); sqlite3_free(end);
             return tab_err(t, "save-index: the file could not be written");
         }
         remove_saved(t);
+        rc = info_exec(t, was ? "INSERT OR REPLACE INTO %s VALUES ('saved_enc', 1), ('index_key', 1)" : "DELETE FROM %s WHERE key IN ('saved_enc', 'index_key')", NULL, 0);
+        if (rc != SQLITE_OK) { sqlite3_free(path); sqlite3_free(end); return rc; }
         rc = info_exec(t, "INSERT OR REPLACE INTO %s VALUES ('saved_file', %Q)", end, 0);
         if (rc == SQLITE_OK) rc = info_exec(t, "INSERT OR REPLACE INTO %s VALUES ('saved_size', %.0s%lld)", "", size);
         if (rc == SQLITE_OK) rc = info_exec(t, "INSERT OR REPLACE INTO %s VALUES ('saved_sum', %.0s%lld)", "", (sqlite3_int64)sum);
@@ -1814,10 +1941,18 @@ static int command(Tab *t, const char *cmd) {
         if (!path) return tab_err(t, "check-index: there is no saved index");
         bad = file_sum(path, 1, &size, &sum) != 0 || one_int(t, "SELECT value FROM %s WHERE key = 'saved_size'", t->info, &wsize) != SQLITE_OK ||
               one_int(t, "SELECT value FROM %s WHERE key = 'saved_sum'", t->info, &wsum) != SQLITE_OK || size != wsize || (sqlite3_int64)sum != wsum;
+        if (!bad && one_int(t, "SELECT value FROM %s WHERE key = 'saved_enc'", t->info, &wsize) == SQLITE_OK && wsize == 1) {
+            int kn = 0;
+            unsigned char *key = conn_key(t->db, &kn);
+            KciVec *v = key ? kci_vec_load_ex(path, key, kn, KCI_VEC_LOAD_AUTH_ONLY) : NULL;
+            key_done(key, kn);
+            if (v) kci_vec_free(v);
+            else { sqlite3_free(path); return tab_err(t, key ? "check-index: the saved index does not open with this connection's key (another key, or the file was changed)" : "check-index: the saved index is encrypted: give its key with kcivec_key() first"); }
+        }
         sqlite3_free(path);
         return bad ? tab_err(t, "check-index: the saved index file is missing or not as it was saved; 'drop-index' removes it, 'save-index' or 'build-graph' makes a new one") : SQLITE_OK;
     }
-    return tab_err(t, "the commands are 'save-index', 'build-graph', 'build-graph-small', 'ef=N', 'max-memory=N', 'check-index' and 'drop-index'");
+    return tab_err(t, "the commands are 'save-index', 'build-graph', 'build-graph-small', 'ef=N', 'max-memory=N', 'forget=on', 'forget=off', 'check-index' and 'drop-index'");
 }
 
 static sqlite3_stmt *prep_meta(Tab *t, int update) {
@@ -1845,6 +1980,7 @@ static int del_row(Tab *t, sqlite3_int64 id) {
     sqlite3_int64 c = 0;
     float *v;
     int rc, p = 0;
+    forget_is_on(t);
     rc = find_slot(t, id, &c, &p);
     if (rc == SQLITE_NOTFOUND) return SQLITE_OK;
     if (rc == SQLITE_OK) rc = load_tail(t);
@@ -1983,6 +2119,7 @@ static int x_update1(sqlite3_vtab *vt, int argc, sqlite3_value **argv, sqlite3_i
         }
     } else if (rc == SQLITE_OK) {                            /* UPDATE: the vector stays in its place */
         sqlite3_int64 old = sqlite3_value_int64(argv[0]);
+        forget_is_on(t);
         id = sqlite3_value_int64(argv[1]);
         rc = find_slot(t, old, &c, &p);
         if (rc == SQLITE_NOTFOUND) rc = tab_err(t, "the row to update is not there");
@@ -2080,7 +2217,7 @@ static int x_update(sqlite3_vtab *vt, int argc, sqlite3_value **argv, sqlite3_in
 }
 
 /* A write transaction begins: another connection may have moved the next free place since this one looked. */
-static int x_begin(sqlite3_vtab *vt) { Tab *t = (Tab *)vt; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; t->log_known = 0; t->log_fail = 0; return SQLITE_OK; }
+static int x_begin(sqlite3_vtab *vt) { Tab *t = (Tab *)vt; t->purge = 0; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; t->log_known = 0; t->log_fail = 0; return SQLITE_OK; }
 static int x_sync(sqlite3_vtab *vt) {
     Tab *t = (Tab *)vt;
     sqlite3_int64 ver;
@@ -2089,6 +2226,11 @@ static int x_sync(sqlite3_vtab *vt) {
     if (t->gone || (t->wrote && !still_mine(t))) { t->gone = 1; t->buf_c = 0; t->tail_dirty = 0; t->wrote = 0; return SQLITE_OK; }
     rc = flush_tail(t);
     if (rc != SQLITE_OK || !t->wrote) return rc;
+    if (t->purge) {
+        t->purge = 0;
+        if (info_text_has(t, "saved_file")) { rc = forget_saved(t); if (rc != SQLITE_OK) return rc; }
+        else forget_left(t);
+    }
     rc = info_exec(t, "INSERT INTO %s VALUES ('version', 1) ON CONFLICT(key) DO UPDATE SET value = value + 1", NULL, 0);
     if (rc == SQLITE_OK && t->log_fail) rc = info_exec(t, "DELETE FROM %s WHERE key IN ('saved_version', 'saved_log')", NULL, 0);   /* a change is not in the log */
     t->log_fail = 0;
@@ -2101,7 +2243,7 @@ static int x_sync(sqlite3_vtab *vt) {
     return SQLITE_OK;
 }
 /* What was undone may be in the index: make it again at the next search. */
-static int x_rollback(sqlite3_vtab *vt) { Tab *t = (Tab *)vt; t->gen++; close_blob(t); t->log_known = 0; if (t->delta) t->dl_stale = 1; else if (t->ix) t->dirty = 1; t->wrote = 0; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; return SQLITE_OK; }
+static int x_rollback(sqlite3_vtab *vt) { Tab *t = (Tab *)vt; t->purge = 0; t->gen++; close_blob(t); t->log_known = 0; if (t->delta) t->dl_stale = 1; else if (t->ix) t->dirty = 1; t->wrote = 0; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; return SQLITE_OK; }
 static int x_savepoint(sqlite3_vtab *vt, int n) { Tab *t = (Tab *)vt; (void)n; close_blob(t); return flush_tail(t); }
 static int x_release(sqlite3_vtab *vt, int n) { (void)n; close_blob((Tab *)vt); return SQLITE_OK; }
 static int x_rollback_to(sqlite3_vtab *vt, int n) { Tab *t = (Tab *)vt; (void)n; t->gen++; close_blob(t); t->log_known = 0; if (t->delta) t->dl_stale = 1; else if (t->ix) t->dirty = 1; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; return SQLITE_OK; }
@@ -2151,6 +2293,25 @@ static int x_shadow_name(const char *suffix) {
     return 0;
 }
 
+static void fn_key(sqlite3_context *ctx, int argc, sqlite3_value **argv) {   /* kcivec_key(text or blob); NULL or '' takes the key away */
+    Conn *c = sqlite3_user_data(ctx);
+    const int n = sqlite3_value_type(argv[0]) == SQLITE_NULL ? 0 : sqlite3_value_bytes(argv[0]);
+    const void *k = n ? sqlite3_value_blob(argv[0]) : NULL;
+    unsigned char *nk = NULL;
+    (void)argc;
+    if (n > 4096) { sqlite3_result_error(ctx, "kcivec_key: at most 4096 bytes", -1); return; }
+    if (n && (!k || !(nk = sqlite3_malloc(n)))) { sqlite3_result_error_nomem(ctx); return; }
+    if (n) memcpy(nk, k, (size_t)n);
+    pthread_mutex_lock(&g_conn_mu);
+    if (c->key) { memset(c->key, 0, (size_t)c->n); sqlite3_free(c->key); }
+    c->key = nk; c->n = n; c->gen++;
+    pthread_mutex_unlock(&g_conn_mu);
+}
+static void fn_index_stats(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc; (void)argv;
+    sqlite3_result_text(ctx, sqlite3_mprintf("{\"mapped\":%lld,\"read_with_key\":%lld,\"refused_with_key\":%lld}", __atomic_load_n(&g_ix[0], __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_ix[1], __ATOMIC_RELAXED), __atomic_load_n(&g_ix[2], __ATOMIC_RELAXED)), -1, sqlite3_free);
+}
 static void fn_small_stats(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc; (void)argv;
     sqlite3_result_text(ctx, sqlite3_mprintf("{\"made\":%lld,\"searches\":%lld,\"rows_read\":%lld,\"table_read\":%lld}", __atomic_load_n(&g_sk[0], __ATOMIC_RELAXED), __atomic_load_n(&g_sk[1], __ATOMIC_RELAXED),
@@ -2158,7 +2319,7 @@ static void fn_small_stats(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 }
 static void fn_version(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc; (void)argv;
-    sqlite3_result_text(ctx, "0.1.0a1 (2026-12-22)", -1, SQLITE_STATIC);
+    sqlite3_result_text(ctx, "0.1.0a2 (2026-12-22)", -1, SQLITE_STATIC);
 }
 
 #ifndef SQLITE_RESULT_SUBTYPE
@@ -3076,6 +3237,14 @@ int sqlite3_kcivec_init(sqlite3 *db, char **err, const sqlite3_api_routines *api
     rc = sqlite3_create_module_v2(db, "kcivec", &kcivec_module, NULL, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "kcivec_version", 0, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, fn_version, NULL, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "kcivec_small_copy_stats", 0, SQLITE_UTF8, NULL, fn_small_stats, NULL, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "kcivec_index_stats", 0, SQLITE_UTF8, NULL, fn_index_stats, NULL, NULL);
+    if (rc == SQLITE_OK) {
+        Conn *c = sqlite3_malloc(sizeof *c);
+        if (!c) return SQLITE_NOMEM;
+        memset(c, 0, sizeof *c); c->db = db;
+        pthread_mutex_lock(&g_conn_mu); c->next = g_conn; g_conn = c; pthread_mutex_unlock(&g_conn_mu);
+        rc = sqlite3_create_function_v2(db, "kcivec_key", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, c, fn_key, NULL, NULL, conn_free);   /* conn_free runs when this fails, too */
+    }
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "kcivec_as_vec0", 0, SQLITE_UTF8, NULL, fn_as_vec0, NULL, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "vec_f32", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, fn_f32, NULL, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "vec_int8", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_RESULT_SUBTYPE, NULL, fn_int8, NULL, NULL);

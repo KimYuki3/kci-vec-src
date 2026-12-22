@@ -13,6 +13,16 @@ or images. There is no search server to run, the data does not leave your machin
 | Current version | 0.2.38 (2026-12-19). Changes per version: the [releases page](https://github.com/KimYuki3/kci-vec-dist/releases). The evaluation package (wheel) is in [kci-vec-dist](https://github.com/KimYuki3/kci-vec-dist) |
 | Stage | Research stage. Every figure was measured by the developer; none has been confirmed by a third party yet |
 
+## The quickest way to try it: inside SQLite
+
+If your data is in SQLite, there is nothing to learn first. [sqlite-kcivec](integrations/sqlite/) is KCI-Vec as a SQLite extension (alpha): virtual tables that take the SQL of sqlite-vec.
+
+```sh
+pip install --pre sqlite-kcivec      # or: npm install sqlite-kcivec@alpha
+```
+
+Its [README](integrations/sqlite/README.md) has the SQL, and what it does next to sqlite-vec.
+
 ## The first ten minutes: put texts in, ask a question
 
 A plain-language explainer of how vector search works, without formulas (in Japanese): ["Where does vector search spend its time?"](https://claude.ai/artifact/ConVBGLKGL9sK5XjJLDvfY).

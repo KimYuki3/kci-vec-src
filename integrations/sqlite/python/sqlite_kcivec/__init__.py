@@ -11,7 +11,7 @@ Or one line, with the SQL left as it is:  sqlite_kcivec.load(db, vec0=True)
 """
 import os, struct, sys
 
-__version__ = "0.1.0a1"
+__version__ = "0.1.0a2"
 _NAME = {"win32": "kcivec.dll", "darwin": "kcivec.dylib"}.get(sys.platform, "kcivec.so")
 
 

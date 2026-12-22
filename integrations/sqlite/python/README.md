@@ -2,7 +2,7 @@
 
 Vector search inside SQLite. A loadable extension that takes the SQL of [sqlite-vec](https://github.com/asg017/sqlite-vec), built on [KCI-Vec](https://github.com/KimYuki3/kci-vec-src).
 
-Alpha: the first public version. The file format and the SQL may still change.
+Alpha. The file format and the SQL may still change.
 
 ```
 pip install --pre sqlite-kcivec
@@ -46,6 +46,7 @@ With `vec0=True` the connection takes `using vec0(...)` as a kcivec table. The t
 - The search is exact by default. An approximate search is one command away: `insert into docs(docs) values ('build-graph')`.
 - `kcivec_search('table', 'column', ?, 10)` searches the vectors of an ordinary table, with no virtual table.
 - Everything lives in the database file. An index saved next to it (`'save-index'`) is optional.
+- `'forget=on'`: a deleted row leaves nothing behind. `select kcivec_key(?)`: the saved index file is encrypted and checked for changes.
 - The functions `vec_f32`, `vec_int8`, `vec_bit`, `vec_length`, `vec_to_json`, `vec_normalize`, `vec_slice`, `vec_add`, `vec_sub`, `vec_quantize_int8`, `vec_quantize_binary`, `vec_distance_l2`, `vec_distance_cosine`, `vec_distance_l1`, `vec_distance_hamming`.
 
 ## Systems

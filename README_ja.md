@@ -13,6 +13,16 @@
 | いまの版 | 0.2.38 (2026-12-19)。版ごとの変更は [配布のページ](https://github.com/KimYuki3/kci-vec-dist/releases)。評価用の配布物 (wheel) は [kci-vec-dist](https://github.com/KimYuki3/kci-vec-dist) |
 | 段階 | 研究段階です。数字はすべて開発者自身の計測で、第三者の確認はまだ受けていません |
 
+## いちばん手軽な試し方: SQLite の中で
+
+データが SQLite にあるなら、先に覚えることはありません。[sqlite-kcivec](integrations/sqlite/) は、KCI-Vec を SQLite の拡張にしたものです (試験版)。sqlite-vec と同じ形の SQL で使えます。
+
+```sh
+pip install --pre sqlite-kcivec      # または: npm install sqlite-kcivec@alpha
+```
+
+SQL の書き方と、sqlite-vec と並べたときの違いは、[説明書](integrations/sqlite/README_ja.md) にあります。
+
 ## 最初の 10 分: 文章を入れて、質問する
 
 ベクトル検索の仕組みを、数式なしで説明した読み物があります: [やさしい解説「ベクトル検索は、どこで時間を使っているのか」](https://claude.ai/artifact/ConVBGLKGL9sK5XjJLDvfY)。
