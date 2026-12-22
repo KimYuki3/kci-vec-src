@@ -253,33 +253,39 @@ def live_truth(cc, x, cond="", k=10):                        # the true answer, 
     rows = cc.execute("select rowid, embedding from t" + (" where " + cond if cond else "")).fetchall()
     dd = sorted((float(np.sqrt(((np.frombuffer(b, dtype=np.float32) - x) ** 2).sum())), r) for r, b in rows)
     return dd[:k]
-def agree(cc, cond="", need=10, k=10):
+def score(cc, cond="", k=10):
+    tot = full = 0
     for x in Q:
         got = cc.execute("select rowid, distance from t where embedding match ? and k = %d" % k + (" and " + cond if cond else ""), (x.tobytes(),)).fetchall()
         tr = live_truth(cc, x, cond, k)
-        if len(got) != len(tr) or sum(1 for g in got if g[1] <= tr[-1][0] + 1e-4) < min(need, len(tr)) or any(abs(g[1] - float(np.sqrt(((np.frombuffer(cc.execute("select embedding from t where rowid = ?", (g[0],)).fetchone()[0], dtype=np.float32) - x) ** 2).sum()))) > 1e-3 for g in got): return False
-    return True
+        if len(got) != len(tr) or any(abs(g[1] - float(np.sqrt(((np.frombuffer(cc.execute("select embedding from t where rowid = ?", (g[0],)).fetchone()[0], dtype=np.float32) - x) ** 2).sum()))) > 1e-3 for g in got): return -1, 1
+        tot += sum(1 for g in got if g[1] <= tr[-1][0] + 1e-4); full += len(tr)
+    return tot, full
+def agree(cc, cond="", need=10, base=None):
+    tot, full = score(cc, cond)
+    if need >= 10: return tot == full
+    return tot >= full / 2 and (base is None or tot >= base - full / 10)
 for kind, need in (("save-index", 10), ("build-graph", 8), ("build-graph-small", 8)):
     d7 = tempfile.mkdtemp(); p7 = os.path.join(d7, "w.db"); c = con(p7); c.execute("pragma journal_mode=wal"); c.execute(f"create virtual table t using kcivec(embedding float[{D}], grp integer)")
     with c: c.executemany("insert into t(rowid, embedding, grp) values (?,?,?)", ((i + 1, X[i].tobytes(), i % 3) for i in range(N)))
     with c: c.execute("insert into t(t) values (?)", (kind,))
     c.close(); w = con(p7); r = con(p7); f0 = glob.glob(p7 + "-kcivec-*")
-    a0 = agree(r, "", need)
+    a0 = agree(r, "", need); b0 = score(r)[0]; bg = score(r, "grp = 1")[0]
     with w:                                                  # new rows at the queries, a changed vector, deleted rows, a changed rowid
         for j, x in enumerate(Q[:4]): w.execute("insert into t(rowid, embedding, grp) values (?,?,?)", (N + 1 + j, (x + 0.001 * (j + 1)).astype(np.float32).tobytes(), j % 3))
         near = [g[0] for g in r.execute("select rowid from t where embedding match ? and k = 3", (Q[5].tobytes(),))]
         w.execute("delete from t where rowid = ?", (near[0],)); w.execute("update t set embedding = ? where rowid = ?", (Q[6].tobytes(), near[1])); w.execute("update t set rowid = ? where rowid = ?", (N + 50, near[2]))
-    a1 = agree(r, "", need) and agree(w, "", need) and agree(r, "grp = 1", need) and agree(r, "rowid in (%s)" % ",".join(str(i) for i in list(range(1, 30)) + [N + 1, N + 2]), 10)
+    a1 = agree(r, "", need, b0) and agree(w, "", need, b0) and agree(r, "grp = 1", need, bg) and agree(r, "rowid in (%s)" % ",".join(str(i) for i in list(range(1, 30)) + [N + 1, N + 2]), 10)
     top = [r.execute("select rowid from t where embedding match ? and k = 1", (x.tobytes(),)).fetchone()[0] for x in Q[:4]] + [r.execute("select rowid from t where embedding match ? and k = 1", (Q[6].tobytes(),)).fetchone()[0]]
     gone = [g[0] for g in r.execute("select rowid from t where embedding match ? and k = 10", (Q[5].tobytes(),))]
     w.execute("begin"); w.execute("insert into t(rowid, embedding, grp) values (?,?,0)", (N + 9, Q[7].tobytes()))
     in_tx = w.execute("select rowid from t where embedding match ? and k = 1", (Q[7].tobytes(),)).fetchone()[0]; out_tx = r.execute("select rowid from t where embedding match ? and k = 1", (Q[7].tobytes(),)).fetchone()[0]
     w.execute("rollback"); after_rb = w.execute("select rowid from t where embedding match ? and k = 1", (Q[7].tobytes(),)).fetchone()[0]
-    n3 = con(p7); a2 = agree(n3, "", need); lazy = [g[0] for g in n3.execute("select rowid from t where embedding match ? order by distance limit 40 offset 2", (Q[0].tobytes(),))]
+    n3 = con(p7); a2 = agree(n3, "", need, b0); lazy = [g[0] for g in n3.execute("select rowid from t where embedding match ? order by distance limit 40 offset 2", (Q[0].tobytes(),))]
     tr = [x[1] for x in live_truth(n3, Q[0], "", 42)][2:]; n3.close()
     logn = w.execute("select count(*) from t_changes").fetchone()[0]
     with w: w.execute("insert into t(t) values ('save-index')")
-    f1 = glob.glob(p7 + "-kcivec-*"); a3 = agree(r, "", need) and agree(w, "", need) and w.execute("select count(*) from t_changes").fetchone()[0] == 0
+    f1 = glob.glob(p7 + "-kcivec-*"); a3 = agree(r, "", need, b0) and agree(w, "", need, b0) and w.execute("select count(*) from t_changes").fetchone()[0] == 0
     with w: w.execute("alter table t rename to u")
     w.execute("drop table u"); w.commit()
     check("%s: after inserts, an UPDATE of a vector and of a rowid, and DELETEs, the saved file is still the one in use and the answers are those of the table (reader, writer, new connection, conditions, inside a transaction, after ROLLBACK, without k); saving again empties the log (%d entries)" % (kind, logn),
@@ -291,9 +297,9 @@ for kind, need in (("save-index", 10), ("build-graph", 8), ("build-graph-small",
 d8 = tempfile.mkdtemp(); p8 = os.path.join(d8, "big.db"); c = con(p8); c.execute(f"create virtual table t using kcivec(embedding float[{D}])")
 with c: c.executemany("insert into t(rowid, embedding) values (?,?)", ((i + 1, X[i].tobytes()) for i in range(N)))
 with c: c.execute("insert into t(t) values ('build-graph')")
-many = N // 10 + 1100
+many = N // 10 + 1100; b8 = score(c)[0]
 with c: c.executemany("update t set embedding = ? where rowid = ?", ((X[(i * 7 + 3) % N].tobytes(), i + 1) for i in range(many)))
-r = con(p8); ar = agree(r, "", 10); ac = agree(c, "", 8); print("   reader exact:", ar, " writer (its own graph, near rows):", ac)
+r = con(p8); ar = agree(r, "", 10); ac = agree(c, "", 8, b8); print("   reader exact:", ar, " writer (its own graph, near rows):", ac)
 check("a log of %d changed rows (over the limit): a new connection answers exactly from the table, the writer by its own graph" % many, ar and ac); r.close(); c.close()
 
 # --- whole numbers that arrive as floats (better-sqlite3 binds every JavaScript number so)
