@@ -11,6 +11,33 @@ pip install --pre sqlite-kcivec        # Python
 npm install sqlite-kcivec@alpha        # Node.js
 ```
 
+## Next to sqlite-vec
+
+The same SQL, run on sqlite-vec and on sqlite-kcivec.
+
+**Cases from sqlite-vec's GitHub issues.** Of 25 cases, 12 did not work in sqlite-vec 0.1.9. All 12 work here; 9 of them still do not work in 0.1.10-alpha.4. The other cases gave the same result in all three (one could not be run).
+
+![12 cases that did not work in sqlite-vec](img/what_works_en.png)
+
+**Time and size.** 100,000 rows of 768 dimensions (Nomic embeddings), the 10 nearest, L2.
+
+![Time to find the 10 nearest](img/query_time_en.png)
+
+| | sqlite-vec 0.1.9 | sqlite-vec 0.1.10-alpha.4 | sqlite-kcivec |
+|---|---|---|---|
+| Exact search, a query | 112 ms | 72.1 ms | 8.05 ms |
+| With the approximate index (`build-graph-small`) | – | not measured | 0.97 ms |
+| Inserting the 100,000 rows | 6.5 s | 7.2 s | 0.78 s |
+| The database file | 311 MB | 311 MB | 313 MB (78.5 MB with an `int8` column) |
+| Memory of the searching process | 37 MB | 32 MB | 111 MB |
+
+![Time to insert 100,000 rows](img/insert_time_en.png)
+
+- Ryzen 7 8845HS, WSL2, SQLite 3.45.1. Query times are the median of three alternating rounds; inserting was timed once.
+- The default search is exact: the answers are the ones reading every row gives. The approximate index gave the true 10 on all 30 queries of this run.
+- sqlite-kcivec uses more memory than sqlite-vec ([Memory](#memory)). The first two searches after a table changes read the whole table (about 0.1 s each here).
+- The approximate indexes of sqlite-vec 0.1.10-alpha.4 were not measured in this run.
+
 ## Try it
 
 ```python

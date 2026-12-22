@@ -11,6 +11,33 @@ pip install --pre sqlite-kcivec        # Python
 npm install sqlite-kcivec@alpha        # Node.js
 ```
 
+## sqlite-vec と並べて
+
+同じ SQL を、sqlite-vec と sqlite-kcivec の両方で流した結果です。
+
+**sqlite-vec の GitHub の報告にある場面。** 25 の場面のうち、12 が sqlite-vec 0.1.9 で通りませんでした。sqlite-kcivec では 12 とも通ります。そのうち 9 つは 0.1.10-alpha.4 でも通りません。残りの場面は 3 つとも同じ結果でした (1 つは動かせませんでした)。
+
+![sqlite-vec でできなかった 12 の場面](img/what_works_ja.png)
+
+**時間と大きさ。** 768 次元を 10 万件 (Nomic の埋め込み)、近い 10 件、L2 距離。
+
+![近い 10 件を探す時間](img/query_time_ja.png)
+
+| | sqlite-vec 0.1.9 | sqlite-vec 0.1.10-alpha.4 | sqlite-kcivec |
+|---|---|---|---|
+| 正確な検索、1 問 | 112 ms | 72.1 ms | 8.05 ms |
+| 近似の索引 (`build-graph-small`) を作ったとき | – | 測っていない | 0.97 ms |
+| 10 万件を入れる | 6.5 秒 | 7.2 秒 | 0.78 秒 |
+| データベースのファイル | 311 MB | 311 MB | 313 MB (`int8` の列なら 78.5 MB) |
+| 探すプロセスのメモリ | 37 MB | 32 MB | 111 MB |
+
+![10 万件を入れる時間](img/insert_time_ja.png)
+
+- Ryzen 7 8845HS、WSL2、SQLite 3.45.1。探す時間は交互に 3 回測った中央値、入れる時間は 1 回です。
+- 既定の検索は正確です (答えは全部の行を読んだときと同じ)。近似の索引は、この回の 30 問とも本当の 10 件を返しました。
+- メモリは sqlite-vec より多く使います ([メモリ](#メモリ))。表を書き換えたあとの最初の 2 問は表を全部読みます (ここでは 1 問 0.1 秒ほど)。
+- sqlite-vec 0.1.10-alpha.4 の近似の索引は、この回は測っていません。
+
 ## 試す
 
 ```python
