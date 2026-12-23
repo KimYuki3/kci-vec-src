@@ -202,6 +202,49 @@ SELECT kcivec_unfollow('docs', 'embedding');    -- removes them
 
 The triggers are plain SQL, so connections that write to `docs` do not need the extension.
 
+## Documents, photos and videos from Python
+
+Five modules sit next to the extension in [`python/sqlite_kcivec/`](python/sqlite_kcivec). They are in the source now and are not in the 0.1.0a2 package yet. Each keeps everything in one SQLite file on your machine.
+
+| Module | What it is |
+|---|---|
+| `sqlite_kcivec.langchain` | A LangChain vector store, `SQLiteKcivec`. It takes the arguments of `SQLiteVec` in the same order. |
+| `sqlite_kcivec.llamaindex` | A LlamaIndex vector store, `SQLiteKcivecVectorStore`. |
+| `sqlite_kcivec.photos` | `PhotoIndex`: search a folder of photos by words or by another photo. |
+| `sqlite_kcivec.videos` | `VideoIndex`: find scenes by words or by a picture, and tell whether a video is one you already have. |
+
+Both stores filter on metadata before the search, so the answer is the k nearest among the texts that pass. `forget=True` leaves nothing of a deleted text in any file, and `key="..."` encrypts the saved index file.
+
+```python
+from sqlite_kcivec.photos import PhotoIndex
+px = PhotoIndex("photos.db")
+px.add_folder("C:/Users/me/Pictures")          # again later: only new and changed files are read
+for path, score in px.search("a dog on the beach", k=10): print(score, path)
+
+from sqlite_kcivec.videos import VideoIndex
+vx = VideoIndex("videos.db")
+vx.add_folder("C:/Users/me/Videos")            # one picture a second is looked at
+for path, seconds, score in vx.search("a dog running on the beach", k=5): print(path, seconds, score)
+for m in vx.same("C:/Downloads/clip.mp4"):     # looks at the first minute of clip.mp4
+    if m["same"]: print(m["video"], m["offset"], m["speed"])
+```
+
+Photos and videos need `pip install sentence-transformers pillow av`. The model is fetched at the first use and then runs offline. Words in Japanese and other languages work. The photos and videos themselves are not copied, and sound is not looked at.
+
+`same()` answers which known video a file is, where in it the file begins, and at what speed it plays. Measured with one minute looked at:
+
+| Asked | Result |
+|---|---|
+| 510 changed copies of 51 live-action clips of 90 s (half size and low quality, a caption and a logo, cropped, tilted and blurred, black bars, brighter, the start cut, another video put before, mirrored, 1.25 times faster) | 509 known |
+| 170 changed copies of 17 animation clips | 170 known |
+| Copies played 1.5 times and 0.8 times as fast (51 each) | 51 and 51 known, the speed told |
+| One minute cut from the middle of 11 long videos (10 to 30 minutes), as it is and changed 4 ways, 255 in all | 253 known at the right place (within 2 s) |
+| Clips and stretches of the same sources that were not in the index (51, 15 and 36) | 0 called the same |
+
+Look at 30 seconds or more: with 20 seconds, 5 of the 51 clips that were not in the index passed as known. A judgement takes about 0.2 s with 12,000 pictures in the index, without the time to read the video.
+
+The tests are `python/test_frameworks.py`, `python/test_photos.py` and `python/test_videos.py`; they pass on Windows 11 (x64), macOS 15 (Apple silicon) and Linux (x86-64).
+
 ## Not there
 
 - More than four vector columns in a table.

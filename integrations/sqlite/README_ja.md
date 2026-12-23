@@ -202,6 +202,49 @@ SELECT kcivec_unfollow('docs', 'embedding');    -- それを外します
 
 トリガーは普通の SQL なので、`docs` に書く接続はこの拡張を読み込んでいなくてもかまいません。
 
+## Python から: 文書・写真・動画
+
+拡張のとなりの [`python/sqlite_kcivec/`](python/sqlite_kcivec) に、5 つのモジュールがあります。いまはソースにあり、0.1.0a2 の包みにはまだ入っていません。どれも、手元の SQLite のファイル 1 つにすべてを置きます。
+
+| モジュール | 中身 |
+|---|---|
+| `sqlite_kcivec.langchain` | LangChain のベクトルストア `SQLiteKcivec`。`SQLiteVec` と同じ順番の引数を取ります。 |
+| `sqlite_kcivec.llamaindex` | LlamaIndex のベクトルストア `SQLiteKcivecVectorStore`。 |
+| `sqlite_kcivec.photos` | `PhotoIndex`: フォルダの写真を、言葉か別の写真で探します。 |
+| `sqlite_kcivec.videos` | `VideoIndex`: 言葉か写真で場面を探します。手元にある動画と同じものかどうかも答えます。 |
+
+2 つのストアは、メタデータの条件で絞ってから探します。答えは、条件を通った文章の中で近い順の k 件です。`forget=True` で、消した文章はどのファイルにも残りません。`key="..."` で、保存した索引のファイルを暗号化します。
+
+```python
+from sqlite_kcivec.photos import PhotoIndex
+px = PhotoIndex("photos.db")
+px.add_folder("C:/Users/me/Pictures")          # 2 回目からは、新しい写真と変わった写真だけを読む
+for path, score in px.search("浜辺の犬", k=10): print(score, path)
+
+from sqlite_kcivec.videos import VideoIndex
+vx = VideoIndex("videos.db")
+vx.add_folder("C:/Users/me/Videos")            # 1 秒に 1 コマを見る
+for path, seconds, score in vx.search("浜辺を走る犬", k=5): print(path, seconds, score)
+for m in vx.same("C:/Downloads/clip.mp4"):     # clip.mp4 の最初の 1 分を見る
+    if m["same"]: print(m["video"], m["offset"], m["speed"])
+```
+
+写真と動画には `pip install sentence-transformers pillow av` が要ります。モデルは最初に使うときに取り込まれ、あとはネットなしで動きます。日本語でもほかの言語でも探せます。写真や動画そのものは写しません。音は見ていません。
+
+`same()` は、渡した動画が手元のどの動画と同じか、その動画のどこから始まるか、何倍速かを答えます。1 分を見たときの実測です。
+
+| 問い合わせ | 結果 |
+|---|---|
+| 90 秒の実写 51 本を加工した写し 510 本 (半分の大きさで低画質、字幕とロゴ、切り抜き、傾けてぼかす、上下の黒帯、明るくする、頭を切る、前に別の動画を付ける、左右反転、1.25 倍速) | 509 本を同じと判定 |
+| アニメ 17 本を加工した写し 170 本 | 170 本を同じと判定 |
+| 1.5 倍速と 0.8 倍の写し (51 本ずつ) | 51 本と 51 本を同じと判定、速さも正解 |
+| 長い動画 11 本 (10〜30 分) の途中から切った 1 分。そのままと 4 通りの加工で 255 本 | 253 本を正しい場所 (2 秒以内) で同じと判定 |
+| 同じ素材の、登録していない動画と部分 (51 本、15 本、36 本) | 同じと答えた数は 0 |
+
+見る時間は 30 秒以上にしてください。20 秒では、登録していない 51 本のうち 5 本を同じと答えました。判定の時間は、12,000 コマを登録した状態で 1 回およそ 0.2 秒です (動画を読む時間は別)。
+
+試験は `python/test_frameworks.py`、`python/test_photos.py`、`python/test_videos.py` です。Windows 11 (x64)、macOS 15 (Apple silicon)、Linux (x86-64) で通っています。
+
 ## 無いもの
 
 - 1 つの表に 5 つ以上のベクトルの列。
