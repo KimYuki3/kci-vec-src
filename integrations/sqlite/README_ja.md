@@ -2,7 +2,7 @@
 
 SQLite の中でベクトル検索をする拡張です。[KCI-Vec](../../README_ja.md) の上に作ってあり、[sqlite-vec](https://github.com/asg017/sqlite-vec) と同じ形の SQL で使えます。
 
-試験版 (0.1.0a3) です。ファイルの形と SQL は、まだ変わることがあります。
+試験版 (0.1.0a4) です。ファイルの形と SQL は、まだ変わることがあります。
 
 [English](README.md)
 
@@ -15,9 +15,9 @@ npm install sqlite-kcivec@alpha        # Node.js
 
 同じ SQL を、sqlite-vec と sqlite-kcivec の両方で流した結果です。
 
-**sqlite-vec の GitHub の報告にある場面。** 25 の場面のうち、12 が sqlite-vec 0.1.9 で通りませんでした。sqlite-kcivec では 12 とも通ります。そのうち 9 つは 0.1.10-alpha.4 でも通りません。残りの場面は 3 つとも同じ結果でした (1 つは動かせませんでした)。
+**sqlite-vec の GitHub の報告にある場面。** 41 の場面のうち、26 は sqlite-vec 0.1.9 が断るか、違う答えを返しました。sqlite-kcivec では 26 とも通ります。そのうち 23 は 0.1.10-alpha.4 でも変わりません。残りの場面は 3 つとも同じ結果でした (1 つは動かせませんでした)。
 
-![sqlite-vec でできなかった 12 の場面](img/what_works_ja.png)
+![sqlite-vec でできなかった 26 の場面](img/what_works_ja.png)
 
 **時間と大きさ。** 768 次元を 10 万件 (Nomic の埋め込み)、近い 10 件、L2 距離。
 
@@ -102,7 +102,7 @@ insert into docs2(rowid, embedding) select rowid, embedding from docs;
 
 - `where embedding match ? and k = 10`、または `where embedding match ? order by distance limit 10`。
 - ベクトルの列が複数ある表では、`match` の左に書いた列で探します。
-- ほかの列の条件 (`=`、`<`、`in`、`like`、`is null` など) と `rowid in (...)` は、探す前に当てはめます。返るのは、条件に合う行の中で近い k 件です。
+- ほかの列の条件 (`=`、`<`、`in`、`like`、`glob`、`is null`、`is ?`、`is not ?` など) と `rowid in (...)` は、探す前に当てはめます。返るのは、条件に合う行の中で近い k 件です。
 - ほかの表との JOIN、`offset`。
 - 既定の検索は正確です (取りこぼしなし)。
 

@@ -1257,6 +1257,9 @@ static int x_best_index(sqlite3_vtab *vt, sqlite3_index_info *info) {
                     case SQLITE_INDEX_CONSTRAINT_GLOB: op = 'b'; break;
                     case SQLITE_INDEX_CONSTRAINT_ISNULL: op = 'n'; break;
                     case SQLITE_INDEX_CONSTRAINT_ISNOTNULL: op = 'N'; break;
+                    /* IS and IS NOT with a value are applied before the search, like = and != */
+                    case SQLITE_INDEX_CONSTRAINT_IS: op = 'I'; break;
+                    case SQLITE_INDEX_CONSTRAINT_ISNOT: op = 'J'; break;
                     default: break;
                 }
             }
@@ -1402,7 +1405,8 @@ static int meta_ids(Tab *t, const char *str, int argc, sqlite3_value **argv, Ids
         switch (op) {
             case '=': o = "= ?"; break;   case '!': o = "!= ?"; break;  case '<': o = "< ?"; break;   case 'l': o = "<= ?"; break;
             case '>': o = "> ?"; break;   case 'g': o = ">= ?"; break;  case 'k': o = "LIKE ?"; break; case 'b': o = "GLOB ?"; break;
-            case 'n': o = "IS NULL"; break; case 'N': o = "IS NOT NULL"; break; default: break;
+            case 'n': o = "IS NULL"; break; case 'N': o = "IS NOT NULL"; break;
+            case 'I': o = "IS ?"; break; case 'J': o = "IS NOT ?"; break; default: break;
         }
         if (o) sqlite3_str_appendf(q, "%s %s", col, o);
         else {                                               /* IN: as many ? as there are values */
@@ -2319,7 +2323,7 @@ static void fn_small_stats(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 }
 static void fn_version(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc; (void)argv;
-    sqlite3_result_text(ctx, "0.1.0a3 (2026-12-24)", -1, SQLITE_STATIC);
+    sqlite3_result_text(ctx, "0.1.0a4 (2026-12-25)", -1, SQLITE_STATIC);
 }
 
 #ifndef SQLITE_RESULT_SUBTYPE
@@ -2505,16 +2509,26 @@ static void fn_normalize(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     if (s > 0) for (i = 0; i < n; i++) v[i] = (float)(v[i] / s);
     sqlite3_result_blob(ctx, v, n * 4, sqlite3_free);
 }
+/* vec_add / vec_sub: two float32 vectors or two int8 vectors; a result that cannot be stored is refused */
 static void fn_add(sqlite3_context *ctx, int argc, sqlite3_value **argv) {        /* user data: non-NULL = subtract */
-    int n, m, i;
-    float *a = any_vec(ctx, argv[0], &n), *b;
+    int n, m, i, ia, ib;
+    float *a = any_vec2(ctx, argv[0], &n, &ia), *b;
     (void)argc;
     if (!a) return;
-    b = any_vec(ctx, argv[1], &m);
+    b = any_vec2(ctx, argv[1], &m, &ib);
     if (!b) { sqlite3_free(a); return; }
+    if (ia == 2 || ib == 2) { sqlite3_result_error(ctx, "kcivec: vec_add and vec_sub do not take bit vectors", -1); sqlite3_free(a); sqlite3_free(b); return; }
+    if (ia != ib) { sqlite3_result_error(ctx, "kcivec: the two vectors are of different types (float32 and int8)", -1); sqlite3_free(a); sqlite3_free(b); return; }
     if (n != m) { sqlite3_result_error(ctx, "kcivec: the two vectors have different lengths", -1); sqlite3_free(a); sqlite3_free(b); return; }
-    for (i = 0; i < n; i++) a[i] = sqlite3_user_data(ctx) ? a[i] - b[i] : a[i] + b[i];
+    for (i = 0; i < n; i++) {
+        a[i] = sqlite3_user_data(ctx) ? a[i] - b[i] : a[i] + b[i];
+        if (ia ? (a[i] < -128.0f || a[i] > 127.0f) : (a[i] != a[i] || a[i] - a[i] != 0.0f)) {
+            sqlite3_result_error(ctx, ia ? "kcivec: the result does not fit in int8 (-128 .. 127)" : "kcivec: the result is not a finite float32 vector", -1);
+            sqlite3_free(a); sqlite3_free(b); return;
+        }
+    }
     sqlite3_free(b);
+    if (ia) { result_i8(ctx, a, n); return; }
     sqlite3_result_blob(ctx, a, n * 4, sqlite3_free);
 }
 static void fn_slice(sqlite3_context *ctx, int argc, sqlite3_value **argv) {      /* vec_slice(v, start, end): start .. end-1 */

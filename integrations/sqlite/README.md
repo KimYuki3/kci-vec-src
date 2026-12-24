@@ -2,7 +2,7 @@
 
 Vector search inside SQLite. A loadable extension built on [KCI-Vec](../../README.md) that takes the SQL of [sqlite-vec](https://github.com/asg017/sqlite-vec).
 
-Alpha (0.1.0a3). The file format and the SQL may still change.
+Alpha (0.1.0a4). The file format and the SQL may still change.
 
 [日本語](README_ja.md)
 
@@ -15,9 +15,9 @@ npm install sqlite-kcivec@alpha        # Node.js
 
 The same SQL, run on sqlite-vec and on sqlite-kcivec.
 
-**Cases from sqlite-vec's GitHub issues.** Of 25 cases, 12 did not work in sqlite-vec 0.1.9. All 12 work here; 9 of them still do not work in 0.1.10-alpha.4. The other cases gave the same result in all three (one could not be run).
+**Cases from sqlite-vec's GitHub issues.** Of 41 cases, in 26 sqlite-vec 0.1.9 refused the SQL or gave a different answer. All 26 work here; 23 of them are unchanged in 0.1.10-alpha.4. The other cases gave the same result in all three (one could not be run).
 
-![12 cases that did not work in sqlite-vec](img/what_works_en.png)
+![26 cases that did not work in sqlite-vec](img/what_works_en.png)
 
 **Time and size.** 100,000 rows of 768 dimensions (Nomic embeddings), the 10 nearest, L2.
 
@@ -102,7 +102,7 @@ insert into docs2(rowid, embedding) select rowid, embedding from docs;
 
 - `where embedding match ? and k = 10`, or `where embedding match ? order by distance limit 10`.
 - In a table with several vector columns, the column to search is the one left of `match`.
-- Conditions on the other columns (`=`, `<`, `in`, `like`, `is null`, ...) and `rowid in (...)` are applied before the search: the result is the k nearest among the rows that pass.
+- Conditions on the other columns (`=`, `<`, `in`, `like`, `glob`, `is null`, `is ?`, `is not ?`, ...) and `rowid in (...)` are applied before the search: the result is the k nearest among the rows that pass.
 - Joins with other tables, `offset`.
 - The search is exact by default.
 

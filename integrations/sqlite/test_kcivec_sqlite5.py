@@ -126,10 +126,29 @@ want = np.clip(np.trunc((u.astype(np.float64) + 1) / (2.0 / 255) - 128), -128, 1
 check("vec_quantize_int8(v, 'unit'): -1..1 to -128..127; vec_slice keeps int8",
       bytes(one("select vec_quantize_int8(?, 'unit')", (u.tobytes(),))) == want.tobytes() and want[0] == -128 and want[1] == 127
       and one("select vec_to_json(vec_slice(vec_int8('[1,2,3,4]'), 1, 3))") == "[2,3]" and one("select vec_length(vec_quantize_int8(?, 'unit'))", (u.tobytes(),)) == 64)
-check("refused: int8 against float32, 300 in vec_int8, vec_f32 / vec_normalize / vec_add of an int8 vector, another rule than 'unit'",
+check("refused: int8 against float32, 300 in vec_int8, vec_f32 / vec_normalize of an int8 vector, another rule than 'unit'",
       refused(c3, "select vec_distance_l2(vec_int8('[1,2,3,4]'), '[1,2,3,4]')") and refused(c3, "select vec_int8('[300]')") and refused(c3, "select vec_int8('[1.5]')")
       and refused(c3, "select vec_f32(vec_int8('[1,2,3,4]'))") and refused(c3, "select vec_normalize(vec_int8('[1,2,3,4]'))")
-      and refused(c3, "select vec_add(vec_int8('[1,2,3,4]'), vec_int8('[1,2,3,4]'))") and refused(c3, "select vec_quantize_int8('[0.5]', 'minmax')"))
+      and refused(c3, "select vec_quantize_int8('[0.5]', 'minmax')"))
+# vec_add / vec_sub of two int8 vectors answer an int8 vector; a sum that cannot be stored is refused
+check("vec_add / vec_sub of int8 vectors stay int8; 127 + 1, -128 - 1, 3e38 + 3e38, int8 with float32 and bit vectors are refused",
+      one("select vec_to_json(vec_add(vec_int8('[1,2,3,4]'), vec_int8('[1,2,3,123]')))") == "[2,4,6,127]"
+      and one("select vec_to_json(vec_sub(vec_int8('[1,-100]'), vec_int8('[3,28]')))") == "[-2,-128]"
+      and one("select vec_length(vec_add(vec_int8('[1,2]'), vec_int8('[1,2]')))") == 2
+      and one("select vec_distance_l2(vec_add(vec_int8('[1,2]'), vec_int8('[1,2]')), vec_int8('[2,4]'))") == 0.0
+      and one("select vec_to_json(vec_add('[1.5, 2]', '[1, 2]'))") == "[2.500000,4.000000]"
+      and refused(c3, "select vec_add(vec_int8('[127]'), vec_int8('[1]'))") and refused(c3, "select vec_sub(vec_int8('[-128]'), vec_int8('[1]'))")
+      and refused(c3, "select vec_add(vec_f32('[3e38]'), vec_f32('[3e38]'))") and refused(c3, "select vec_add(vec_int8('[1]'), '[1]')")
+      and refused(c3, "select vec_add(vec_bit(x'0f'), vec_bit(x'0f'))"))
+# IS / IS NOT with a value are applied before the search
+c3.execute("create virtual table isv using kcivec(embedding float[2], hidden integer, name text)")
+with c3: c3.executemany("insert into isv(rowid, embedding, hidden, name) values (?,?,?,?)", [(i, "[%d, 0]" % i, None if i == 7 else i % 2, None if i == 4 else "n%d" % i) for i in range(1, 13)])
+isq = lambda w, a=(): [r[0] for r in c3.execute("select rowid from isv where embedding match '[0, 0]' and k = 3 and " + w, a)]
+check("IS / IS NOT with a value: the k nearest among the rows that pass, NULLs as SQL has them",
+      isq("hidden is 0") == [2, 4, 6] and isq("hidden is not 0") == [1, 3, 5] and isq("hidden is ?", (1,)) == [1, 3, 5]
+      and isq("hidden is not 1") == [2, 4, 6] and isq("hidden is not ?", (0,)) == [1, 3, 5] and isq("name is 'n9'") == [9]
+      and isq("name is not 'n1'") == [2, 3, 4] and isq("hidden is ?", (None,)) == [7] and isq("hidden is not ?", (None,)) == [1, 2, 3]
+      and isq("hidden is not 0 and name is not 'n1'") == [3, 5, 7])
 c3.close()
 
 # int8 rows in an ordinary table, through kcivec_search (the query: float32 blob or text)

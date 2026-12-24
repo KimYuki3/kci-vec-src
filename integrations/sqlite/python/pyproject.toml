@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sqlite-kcivec"
-version = "0.1.0a3"
+version = "0.1.0a4"
 description = "Vector search inside SQLite: a loadable extension that takes the SQL of sqlite-vec (exact search by default), with LangChain and LlamaIndex stores and photo and video search"
 readme = "README.md"
 requires-python = ">=3.9"
