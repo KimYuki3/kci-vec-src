@@ -2,7 +2,7 @@
 
 SQLite の中でベクトル検索をする拡張です。[KCI-Vec](../../README_ja.md) の上に作ってあり、[sqlite-vec](https://github.com/asg017/sqlite-vec) と同じ形の SQL で使えます。
 
-試験版 (0.1.0a2) です。ファイルの形と SQL は、まだ変わることがあります。
+試験版 (0.1.0a3) です。ファイルの形と SQL は、まだ変わることがあります。
 
 [English](README.md)
 
@@ -204,7 +204,7 @@ SELECT kcivec_unfollow('docs', 'embedding');    -- それを外します
 
 ## Python から: 文書・写真・動画
 
-拡張のとなりの [`python/sqlite_kcivec/`](python/sqlite_kcivec) に、5 つのモジュールがあります。いまはソースにあり、0.1.0a2 の包みにはまだ入っていません。どれも、手元の SQLite のファイル 1 つにすべてを置きます。
+Python の包みに、5 つのモジュールが入っています (0.1.0a3 から。ソースは [`python/sqlite_kcivec/`](python/sqlite_kcivec))。どれも、手元の SQLite のファイル 1 つにすべてを置きます。モジュールが使う道具は、`pip install --pre "sqlite-kcivec[langchain]"`、`[llamaindex]`、`[photos]`、`[videos]` で一緒に入ります。
 
 | モジュール | 中身 |
 |---|---|

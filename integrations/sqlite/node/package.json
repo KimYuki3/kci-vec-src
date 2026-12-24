@@ -1,6 +1,6 @@
 {
   "name": "sqlite-kcivec",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "Vector search inside SQLite: a loadable extension that takes the SQL of sqlite-vec (float, int8 and bit vectors, exact search by default)",
   "main": "index.js",
   "types": "index.d.ts",

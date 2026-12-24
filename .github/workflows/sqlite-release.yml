@@ -3,7 +3,7 @@
 # environments and tried; and (only when asked) the wheels are published to PyPI by Trusted Publishing, which also
 # attaches provenance (where and from which commit each file was built).
 #   gh workflow run sqlite-release.yml --ref main                                 build and test only
-#   gh workflow run sqlite-release.yml --ref sqlite-v0.1.0a2 -f publish=true      ... then publish to PyPI
+#   gh workflow run sqlite-release.yml --ref sqlite-v0.1.0a3 -f publish=true      ... then publish to PyPI
 # The npm package is not published from here: it is the artifact "node-package" (npm publish <the .tgz> --tag alpha).
 # Linux libraries are built in the manylinux_2_28 images (glibc 2.28: RHEL 8, Ubuntu 20.04 and later).
 name: sqlite-release
@@ -109,6 +109,15 @@ jobs:
           C="$RUNNER_TEMP/clean/bin/python"; [ -x "$C" ] || C="$RUNNER_TEMP/clean/Scripts/python.exe"
           "$C" -m pip -q install python/dist/*.whl
           mkdir "$RUNNER_TEMP/run" && cp python/test_package.py "$RUNNER_TEMP/run/" && cd "$RUNNER_TEMP/run" && "$C" test_package.py
+      - name: the LangChain and LlamaIndex stores, from the same wheel with its extras
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'windows-latest'
+        run: |
+          set -eo pipefail
+          cd integrations/sqlite
+          C="$RUNNER_TEMP/clean/bin/python"; [ -x "$C" ] || C="$RUNNER_TEMP/clean/Scripts/python.exe"
+          W="$(ls python/dist/*.whl)"
+          "$C" -m pip -q install "${W}[langchain,llamaindex]"
+          cp python/test_frameworks.py "$RUNNER_TEMP/run/" && cd "$RUNNER_TEMP/run" && "$C" test_frameworks.py
       - name: what the library needs from the system
         run: |
           cd integrations/sqlite

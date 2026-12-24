@@ -2,7 +2,7 @@
 
 Vector search inside SQLite. A loadable extension built on [KCI-Vec](../../README.md) that takes the SQL of [sqlite-vec](https://github.com/asg017/sqlite-vec).
 
-Alpha (0.1.0a2). The file format and the SQL may still change.
+Alpha (0.1.0a3). The file format and the SQL may still change.
 
 [日本語](README_ja.md)
 
@@ -204,7 +204,7 @@ The triggers are plain SQL, so connections that write to `docs` do not need the 
 
 ## Documents, photos and videos from Python
 
-Five modules sit next to the extension in [`python/sqlite_kcivec/`](python/sqlite_kcivec). They are in the source now and are not in the 0.1.0a2 package yet. Each keeps everything in one SQLite file on your machine.
+Five modules come with the Python package (from 0.1.0a3; the source is in [`python/sqlite_kcivec/`](python/sqlite_kcivec)). Each keeps everything in one SQLite file on your machine. What a module needs is installed with an extra: `pip install --pre "sqlite-kcivec[langchain]"`, `[llamaindex]`, `[photos]` or `[videos]`.
 
 | Module | What it is |
 |---|---|

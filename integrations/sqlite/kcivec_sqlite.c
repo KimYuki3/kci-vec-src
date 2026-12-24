@@ -2319,7 +2319,7 @@ static void fn_small_stats(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 }
 static void fn_version(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc; (void)argv;
-    sqlite3_result_text(ctx, "0.1.0a2 (2026-12-22)", -1, SQLITE_STATIC);
+    sqlite3_result_text(ctx, "0.1.0a3 (2026-12-24)", -1, SQLITE_STATIC);
 }
 
 #ifndef SQLITE_RESULT_SUBTYPE
