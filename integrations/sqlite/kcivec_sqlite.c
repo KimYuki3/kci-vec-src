@@ -26,6 +26,9 @@ SQLITE_EXTENSION_INIT1
 #define SQLITE_INDEX_CONSTRAINT_LIMIT 73
 #define SQLITE_INDEX_CONSTRAINT_OFFSET 74
 #endif
+#ifndef SQLITE_INDEX_CONSTRAINT_REGEXP
+#define SQLITE_INDEX_CONSTRAINT_REGEXP 67
+#endif
 #ifndef SQLITE_DIRECTONLY
 #define SQLITE_DIRECTONLY 0x000080000
 #endif
@@ -69,6 +72,7 @@ typedef struct {
     char *enc_bad; int enc_bad_gen;
     int loaded;
     int wrote;               /* this connection wrote to the table in the open transaction */
+    int dels, del_acc;
     sqlite3_int64 ver;       /* the version of the table the index stands for */
     int tail_known, tail_dirty, tail_n;
     sqlite3_int64 tail_c, nfree;
@@ -1016,6 +1020,23 @@ static void tab_free(Tab *t) {
     sqlite3_free(t);
 }
 
+static int metric_of(const char *spec) {
+    const char *p;
+    int n = 0;
+    for (p = spec; *p; p++) if (!sqlite3_strnicmp(p, "distance_metric", 15)) break;
+    if (!*p) return -1;
+    p += 15;
+    while (*p == ' ') p++;
+    if (*p != '=') return -2;
+    p++;
+    while (*p == ' ') p++;
+    while (p[n] && p[n] != ' ' && p[n] != ',' && p[n] != ')') n++;
+    if (n == 6 && !sqlite3_strnicmp(p, "cosine", 6)) return 0;
+    if (n == 2 && !sqlite3_strnicmp(p, "l2", 2)) return 1;
+    if (n == 2 && !sqlite3_strnicmp(p, "l1", 2)) return 2;
+    if (n == 7 && !sqlite3_strnicmp(p, "hamming", 7)) return 3;
+    return -2;
+}
 static int is_vec_arg(const char *a) { return !sqlite3_strlike("%float%[%", a, 0) || !sqlite3_strlike("% int8%[%", a, 0) || !sqlite3_strlike("% bit%[%", a, 0); }
 /* aux: NULL, or not NULL for the table object of a further vector column (no declaration to SQLite, see Tab.sub) */
 static int tab_init(sqlite3 *db, void *aux, int argc, const char *const *argv, sqlite3_vtab **out, char **err, int create) {
@@ -1025,7 +1046,7 @@ static int tab_init(sqlite3 *db, void *aux, int argc, const char *const *argv, s
     sqlite3_str *decl, *mk;
     sqlite3_int64 v;
     char *sql;
-    int dim = 0, i = 0, a, rc, pk = 0, a0 = 3, iv = -1, nopt = 0, i8 = 0, subarg[MAXSUB];
+    int dim = 0, i = 0, a, rc, pk = 0, a0 = 3, iv = -1, nopt = 0, i8 = 0, met, subarg[MAXSUB];
     const int is_sub = aux != NULL;
     if (argc > 4 && !sqlite3_strlike("%primary key%", argv[3], 0)) {   /* the key column comes first, as sqlite-vec users write it */
         const char *p = argv[3];
@@ -1044,7 +1065,8 @@ static int tab_init(sqlite3 *db, void *aux, int argc, const char *const *argv, s
     b = strchr(spec, '[');
     if (b) dim = atoi(b + 1);
     i8 = !b || !sqlite3_strlike("%float%[%", spec, 0) ? 0 : !sqlite3_strlike("% int8%[%", spec, 0) ? 1 : !sqlite3_strlike("% bit%[%", spec, 0) ? 2 : 0;   /* 1: int8, 2: bit */
-    if (i8 == 2 && (dim % 8 || strstr(spec, "distance_metric=cosine") || strstr(spec, "distance_metric=l"))) {
+    met = metric_of(spec);
+    if (i8 == 2 && (dim % 8 || (met != -1 && met != 3))) {
         *err = sqlite3_mprintf("kcivec: a bit[N] column needs N to be a multiple of 8, and its distance is the Hamming distance");
         return SQLITE_ERROR;
     }
@@ -1052,12 +1074,14 @@ static int tab_init(sqlite3 *db, void *aux, int argc, const char *const *argv, s
         *err = sqlite3_mprintf("kcivec: write the vector column as  name float[N] ,  name int8[N]  or  name bit[N]  (optionally followed by distance_metric=cosine or l2), before it optionally  name integer primary key  or  name text primary key , after it up to %d other columns as  name type", MAXMETA);
         return SQLITE_ERROR;
     }
+    if (met == 2) { *err = sqlite3_mprintf("kcivec: distance_metric=L1 is not there for a table column (cosine and L2 are; vec_distance_l1() works in a query)"); return SQLITE_ERROR; }
+    if (met == -2 || (met == 3 && i8 != 2)) { *err = sqlite3_mprintf("kcivec: distance_metric is cosine or L2 (hamming for a bit[N] column)"); return SQLITE_ERROR; }
     t = sqlite3_malloc(sizeof(*t));
     if (!t) return SQLITE_NOMEM;
     memset(t, 0, sizeof(*t));
     if (!is_sub) sqlite3_vtab_config(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
     t->maxmb = -1; t->forget = -1; t->is_sub = is_sub;
-    t->db = db; t->pk = pk; t->dim = dim; t->l2 = strstr(spec, "distance_metric=cosine") ? 0 : 1;
+    t->db = db; t->pk = pk; t->dim = dim; t->l2 = met == 0 ? 0 : 1;
     t->i8 = i8 == 1; t->bit = i8 == 2; t->vb = i8 == 1 ? dim : i8 == 2 ? dim / 8 : dim * 4;
     t->chunk = CHUNK_BYTES / t->vb > 0 ? CHUNK_BYTES / t->vb : 1;
     t->schema = sqlite3_mprintf("%s", argv[1]); t->name = sqlite3_mprintf("%s", argv[2]);
@@ -1244,6 +1268,13 @@ static int x_best_index(sqlite3_vtab *vt, sqlite3_index_info *info) {
                 colc = '@';
                 op = c->op == SQLITE_INDEX_CONSTRAINT_NE ? '!' : c->op == SQLITE_INDEX_CONSTRAINT_LT ? '<' : c->op == SQLITE_INDEX_CONSTRAINT_LE ? 'l' : c->op == SQLITE_INDEX_CONSTRAINT_GT ? '>' : 'g';
             }
+            else if (col == -2 && (c->op == SQLITE_INDEX_CONSTRAINT_EQ || c->op == SQLITE_INDEX_CONSTRAINT_NE || c->op == SQLITE_INDEX_CONSTRAINT_LT || c->op == SQLITE_INDEX_CONSTRAINT_LE ||
+                                   c->op == SQLITE_INDEX_CONSTRAINT_GT || c->op == SQLITE_INDEX_CONSTRAINT_GE || c->op == SQLITE_INDEX_CONSTRAINT_LIKE || c->op == SQLITE_INDEX_CONSTRAINT_GLOB)) {
+                colc = '$';
+                if (c->op == SQLITE_INDEX_CONSTRAINT_EQ && can_in && sqlite3_vtab_in(info, i, -1)) { op = 'i'; sqlite3_vtab_in(info, i, 1); }
+                else op = c->op == SQLITE_INDEX_CONSTRAINT_EQ ? '=' : c->op == SQLITE_INDEX_CONSTRAINT_NE ? '!' : c->op == SQLITE_INDEX_CONSTRAINT_LT ? '<' : c->op == SQLITE_INDEX_CONSTRAINT_LE ? 'l' :
+                          c->op == SQLITE_INDEX_CONSTRAINT_GT ? '>' : c->op == SQLITE_INDEX_CONSTRAINT_GE ? 'g' : c->op == SQLITE_INDEX_CONSTRAINT_LIKE ? 'k' : 'b';
+            }
             else if (col >= 1 && col <= t->nmeta) {
                 colc = (char)('a' + col - 1);
                 switch (c->op) {
@@ -1260,6 +1291,7 @@ static int x_best_index(sqlite3_vtab *vt, sqlite3_index_info *info) {
                     /* IS and IS NOT with a value are applied before the search, like = and != */
                     case SQLITE_INDEX_CONSTRAINT_IS: op = 'I'; break;
                     case SQLITE_INDEX_CONSTRAINT_ISNOT: op = 'J'; break;
+                    case SQLITE_INDEX_CONSTRAINT_REGEXP: op = 'x'; break;
                     default: break;
                 }
             }
@@ -1267,8 +1299,8 @@ static int x_best_index(sqlite3_vtab *vt, sqlite3_index_info *info) {
             s[2 * n] = op; s[2 * n + 1] = colc; info->aConstraintUsage[i].argvIndex = ++n; info->aConstraintUsage[i].omit = 1;
         }
         /* LIMIT may stand for k only when nothing is left for SQLite to test afterwards and there is no OFFSET. */
-        if (il >= 0 && ioff < 0 && !left) { s[2 * n] = 'L'; s[2 * n + 1] = '-'; info->aConstraintUsage[il].argvIndex = ++n; }
         if (info->nOrderBy == 1 && vcol(t, info->aOrderBy[0].iColumn) == t->nmeta + 1 && !info->aOrderBy[0].desc) info->orderByConsumed = 1;
+        if (il >= 0 && ioff < 0 && !left && (info->nOrderBy == 0 || info->orderByConsumed)) { s[2 * n] = 'L'; s[2 * n + 1] = '-'; info->aConstraintUsage[il].argvIndex = ++n; }
         info->estimatedCost = 10.0; info->estimatedRows = 10;
     } else {
         int ir = -1, ik = -1;
@@ -1364,20 +1396,33 @@ static int key_add(sqlite3_str *key, sqlite3_value *v) {
 static int range_ids(Tab *t, const char *str, int argc, sqlite3_value **argv, Ids *out) {
     sqlite3_str *q = sqlite3_str_new(t->db);
     sqlite3_stmt *st = NULL;
+    sqlite3_value *v;
     char *sql;
-    int a, rc, bind = 0;
+    int a, rc = SQLITE_OK, bind = 0;
     sqlite3_str_appendf(q, "SELECT rowid FROM %s WHERE 1", t->rows);
-    for (a = 0; a < argc; a++) {
-        char op = str[2 * a];
-        if (str[2 * a + 1] != '@') continue;
-        sqlite3_str_appendf(q, " AND rowid %s ?", op == '!' ? "!=" : op == '<' ? "<" : op == 'l' ? "<=" : op == '>' ? ">" : ">=");
+    for (a = 0; a < argc && rc == SQLITE_OK; a++) {
+        char op = str[2 * a], cc = str[2 * a + 1];
+        if (cc != '@' && cc != '$') continue;
+        if (op == 'i') {                                     /* key IN: as many ? as there are values */
+            int cnt = 0;
+            sqlite3_str_appendall(q, " AND key IN (");
+            for (rc = sqlite3_vtab_in_first(argv[a], &v); rc == SQLITE_OK && v; rc = sqlite3_vtab_in_next(argv[a], &v)) sqlite3_str_appendall(q, cnt++ ? ",?" : "?");
+            if (rc == SQLITE_DONE) rc = SQLITE_OK;
+            sqlite3_str_appendall(q, ")");
+        } else sqlite3_str_appendf(q, " AND %s %s ?", cc == '@' ? "rowid" : "key", op == '=' ? "=" : op == '!' ? "!=" : op == '<' ? "<" : op == 'l' ? "<=" : op == '>' ? ">" : op == 'g' ? ">=" : op == 'k' ? "LIKE" : "GLOB");
     }
     sqlite3_str_appendall(q, " ORDER BY rowid");
     sql = sqlite3_str_finish(q);
-    if (!sql) return SQLITE_NOMEM;
+    if (rc != SQLITE_OK || !sql) { sqlite3_free(sql); return rc != SQLITE_OK ? rc : SQLITE_NOMEM; }
     rc = sqlite3_prepare_v2(t->db, sql, -1, &st, NULL);
     sqlite3_free(sql);
-    for (a = 0; a < argc && rc == SQLITE_OK; a++) if (str[2 * a + 1] == '@') sqlite3_bind_value(st, ++bind, argv[a]);
+    for (a = 0; a < argc && rc == SQLITE_OK; a++) {
+        if (str[2 * a + 1] != '@' && str[2 * a + 1] != '$') continue;
+        if (str[2 * a] == 'i') {
+            for (rc = sqlite3_vtab_in_first(argv[a], &v); rc == SQLITE_OK && v; rc = sqlite3_vtab_in_next(argv[a], &v)) sqlite3_bind_value(st, ++bind, v);
+            if (rc == SQLITE_DONE) rc = SQLITE_OK;
+        } else sqlite3_bind_value(st, ++bind, argv[a]);
+    }
     while (rc == SQLITE_OK && (rc = sqlite3_step(st)) == SQLITE_ROW) rc = ids_push(out, (uint64_t)sqlite3_column_int64(st, 0));
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? SQLITE_OK : rc;
@@ -1399,14 +1444,14 @@ static int meta_ids(Tab *t, const char *str, int argc, sqlite3_value **argv, Ids
     for (a = 0; a < argc && rc == SQLITE_OK; a++) {
         char op = str[2 * a], cc = str[2 * a + 1];
         const char *col, *o = NULL;
-        if (cc == '-' || cc == '@') continue;
+        if (cc == '-' || cc == '@' || cc == '$') continue;
         col = t->meta[cc - 'a'];
         if (terms++) sqlite3_str_appendall(q, " AND ");
         switch (op) {
             case '=': o = "= ?"; break;   case '!': o = "!= ?"; break;  case '<': o = "< ?"; break;   case 'l': o = "<= ?"; break;
             case '>': o = "> ?"; break;   case 'g': o = ">= ?"; break;  case 'k': o = "LIKE ?"; break; case 'b': o = "GLOB ?"; break;
             case 'n': o = "IS NULL"; break; case 'N': o = "IS NOT NULL"; break;
-            case 'I': o = "IS ?"; break; case 'J': o = "IS NOT ?"; break; default: break;
+            case 'I': o = "IS ?"; break; case 'J': o = "IS NOT ?"; break; case 'x': o = "REGEXP ?"; keyok = 0; break; default: break;
         }
         if (o) sqlite3_str_appendf(q, "%s %s", col, o);
         else {                                               /* IN: as many ? as there are values */
@@ -1424,7 +1469,7 @@ static int meta_ids(Tab *t, const char *str, int argc, sqlite3_value **argv, Ids
     sqlite3_free(sql);
     for (a = 0; a < argc && rc == SQLITE_OK; a++) {
         char op = str[2 * a], cc = str[2 * a + 1];
-        if (cc == '-' || cc == '@' || op == 'n' || op == 'N') continue;
+        if (cc == '-' || cc == '@' || cc == '$' || op == 'n' || op == 'N') continue;
         if (op == 'i') {
             for (rc = sqlite3_vtab_in_first(argv[a], &v); rc == SQLITE_OK && v; rc = sqlite3_vtab_in_next(argv[a], &v)) {
                 sqlite3_bind_value(st, ++bind, v);
@@ -1624,7 +1669,7 @@ static int x_filter(sqlite3_vtab_cursor *vc, int num, const char *str, int argc,
             } else if (op == 'r') {
                 has_rin = 1;
                 if (sqlite3_value_type(argv[a]) == SQLITE_INTEGER && ids_push(&rin, (uint64_t)sqlite3_value_int64(argv[a])) != SQLITE_OK) rc = SQLITE_NOMEM;
-            } else if (str[2 * a + 1] == '@') has_rng = 1;
+            } else if (str[2 * a + 1] == '@' || str[2 * a + 1] == '$') has_rng = 1;
             else if (str[2 * a + 1] != '-') has_meta = 1;
         }
         if (rc == SQLITE_OK && has_meta) rc = meta_ids(t, str, argc, argv, &allow);
@@ -1985,6 +2030,7 @@ static int del_row(Tab *t, sqlite3_int64 id) {
     float *v;
     int rc, p = 0;
     forget_is_on(t);
+    t->dels++;
     rc = find_slot(t, id, &c, &p);
     if (rc == SQLITE_NOTFOUND) return SQLITE_OK;
     if (rc == SQLITE_OK) rc = load_tail(t);
@@ -2221,7 +2267,37 @@ static int x_update(sqlite3_vtab *vt, int argc, sqlite3_value **argv, sqlite3_in
 }
 
 /* A write transaction begins: another connection may have moved the next free place since this one looked. */
-static int x_begin(sqlite3_vtab *vt) { Tab *t = (Tab *)vt; t->purge = 0; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; t->log_known = 0; t->log_fail = 0; return SQLITE_OK; }
+static int x_begin(sqlite3_vtab *vt) { Tab *t = (Tab *)vt; t->purge = 0; t->dels = 0; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; t->log_known = 0; t->log_fail = 0; return SQLITE_OK; }
+static int give_back(Tab *t, int ndel) {
+    sqlite3_int64 n = 0;
+    char *sql;
+    int rc = load_tail(t);
+    if (rc != SQLITE_OK || t->tail_c == 0) return rc;
+    rc = one_int(t, "SELECT EXISTS(SELECT 1 FROM %s)", t->rows, &n);
+    if (rc != SQLITE_OK) return rc;
+    if (!n) {
+        close_blob(t);
+        rc = one_int(t, "DELETE FROM %s", t->chunks, &n);
+        if (rc == SQLITE_OK) rc = one_int(t, "DELETE FROM %s", t->freet, &n);
+        if (rc != SQLITE_OK) return rc;
+        t->buf_c = 0; t->tail_c = 0; t->tail_n = 0; t->nfree = 0; t->tail_dirty = 1; t->del_acc = 0;
+        return flush_tail1(t);
+    }
+    t->del_acc += ndel;
+    if (t->del_acc < t->chunk || t->del_acc < t->nfree / 8 || t->nfree < t->chunk) return SQLITE_OK;
+    t->del_acc = 0;
+    close_blob(t);
+    if (t->buf_c != t->tail_c) t->buf_c = 0;                 /* written out already (flush_tail); it may be one that goes */
+    sql = sqlite3_mprintf("DELETE FROM %s WHERE id <> %lld AND id IN (SELECT c FROM %s GROUP BY c HAVING count(*) >= %d)", t->chunks, t->tail_c, t->freet, t->chunk);
+    rc = sql ? sqlite3_exec(t->db, sql, NULL, NULL, NULL) : SQLITE_NOMEM;
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK || sqlite3_changes(t->db) == 0) return rc;
+    sql = sqlite3_mprintf("DELETE FROM %s WHERE c <> %lld AND c NOT IN (SELECT id FROM %s)", t->freet, t->tail_c, t->chunks);
+    rc = sql ? sqlite3_exec(t->db, sql, NULL, NULL, NULL) : SQLITE_NOMEM;
+    sqlite3_free(sql);
+    if (rc == SQLITE_OK) t->nfree -= sqlite3_changes(t->db);
+    return rc;
+}
 static int x_sync(sqlite3_vtab *vt) {
     Tab *t = (Tab *)vt;
     sqlite3_int64 ver;
@@ -2230,6 +2306,7 @@ static int x_sync(sqlite3_vtab *vt) {
     if (t->gone || (t->wrote && !still_mine(t))) { t->gone = 1; t->buf_c = 0; t->tail_dirty = 0; t->wrote = 0; return SQLITE_OK; }
     rc = flush_tail(t);
     if (rc != SQLITE_OK || !t->wrote) return rc;
+    if (t->dels) { int nd = t->dels; t->dels = 0; rc = give_back(t, nd); if (rc != SQLITE_OK) return rc; }
     if (t->purge) {
         t->purge = 0;
         if (info_text_has(t, "saved_file")) { rc = forget_saved(t); if (rc != SQLITE_OK) return rc; }
@@ -2247,7 +2324,7 @@ static int x_sync(sqlite3_vtab *vt) {
     return SQLITE_OK;
 }
 /* What was undone may be in the index: make it again at the next search. */
-static int x_rollback(sqlite3_vtab *vt) { Tab *t = (Tab *)vt; t->purge = 0; t->gen++; close_blob(t); t->log_known = 0; if (t->delta) t->dl_stale = 1; else if (t->ix) t->dirty = 1; t->wrote = 0; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; return SQLITE_OK; }
+static int x_rollback(sqlite3_vtab *vt) { Tab *t = (Tab *)vt; t->purge = 0; t->dels = 0; t->gen++; close_blob(t); t->log_known = 0; if (t->delta) t->dl_stale = 1; else if (t->ix) t->dirty = 1; t->wrote = 0; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; return SQLITE_OK; }
 static int x_savepoint(sqlite3_vtab *vt, int n) { Tab *t = (Tab *)vt; (void)n; close_blob(t); return flush_tail(t); }
 static int x_release(sqlite3_vtab *vt, int n) { (void)n; close_blob((Tab *)vt); return SQLITE_OK; }
 static int x_rollback_to(sqlite3_vtab *vt, int n) { Tab *t = (Tab *)vt; (void)n; t->gen++; close_blob(t); t->log_known = 0; if (t->delta) t->dl_stale = 1; else if (t->ix) t->dirty = 1; t->tail_known = 0; t->tail_dirty = 0; t->buf_c = 0; return SQLITE_OK; }
@@ -2323,7 +2400,7 @@ static void fn_small_stats(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 }
 static void fn_version(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc; (void)argv;
-    sqlite3_result_text(ctx, "0.1.0a4 (2026-12-25)", -1, SQLITE_STATIC);
+    sqlite3_result_text(ctx, "0.1.0a5 (2026-12-25)", -1, SQLITE_STATIC);
 }
 
 #ifndef SQLITE_RESULT_SUBTYPE
@@ -2483,6 +2560,12 @@ static void fn_length(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     float *v = any_vec2(ctx, argv[0], &n, &is8);
     (void)argc;
     if (v) { sqlite3_free(v); sqlite3_result_int(ctx, n); }
+}
+static void fn_type(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    int n, is8;
+    float *v = any_vec2(ctx, argv[0], &n, &is8);
+    (void)argc;
+    if (v) { sqlite3_free(v); sqlite3_result_text(ctx, is8 == 1 ? "int8" : is8 == 2 ? "bit" : "float32", -1, SQLITE_STATIC); }
 }
 static void fn_to_json(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     int n, i, is8;
@@ -3197,6 +3280,99 @@ static int o_column(sqlite3_vtab_cursor *vc, sqlite3_context *ctx, int col) {
     if (col == 0) sqlite3_result_double(ctx, c->h[c->i].d);
     return SQLITE_OK;
 }
+typedef struct { sqlite3_vtab base; sqlite3 *db; } EachTab;
+typedef struct { sqlite3_vtab_cursor base; int kind, n, i; unsigned char *buf; } EachCur;   /* kind 0 float32, 1 int8, 2 bit */
+static int each_connect(sqlite3 *db, void *aux, int argc, const char *const *argv, sqlite3_vtab **out, char **err) {
+    EachTab *t;
+    int rc = sqlite3_declare_vtab(db, "CREATE TABLE x(value, vector HIDDEN)");
+    (void)aux; (void)argc; (void)argv; (void)err;
+    if (rc != SQLITE_OK) return rc;
+    t = sqlite3_malloc(sizeof(*t));
+    if (!t) return SQLITE_NOMEM;
+    memset(t, 0, sizeof(*t));
+    t->db = db; *out = &t->base;
+    return SQLITE_OK;
+}
+static int each_disconnect(sqlite3_vtab *vt) { sqlite3_free(vt); return SQLITE_OK; }
+static int each_best_index(sqlite3_vtab *vt, sqlite3_index_info *info) {
+    int i, seen = 0;
+    (void)vt;
+    for (i = 0; i < info->nConstraint; i++) {
+        if (info->aConstraint[i].iColumn != 1 || info->aConstraint[i].op != SQLITE_INDEX_CONSTRAINT_EQ) continue;
+        seen = 1;
+        if (!info->aConstraint[i].usable) continue;
+        info->aConstraintUsage[i].argvIndex = 1; info->aConstraintUsage[i].omit = 1;
+        info->idxNum = 1; info->estimatedCost = 10.0; info->estimatedRows = 100;
+        return SQLITE_OK;
+    }
+    if (seen) return SQLITE_CONSTRAINT;                      /* the vector is not known in this plan */
+    info->idxNum = 0; info->estimatedCost = 1.0; info->estimatedRows = 0;
+    return SQLITE_OK;
+}
+static int each_open(sqlite3_vtab *vt, sqlite3_vtab_cursor **out) {
+    EachCur *c = sqlite3_malloc(sizeof(*c));
+    (void)vt;
+    if (!c) return SQLITE_NOMEM;
+    memset(c, 0, sizeof(*c));
+    *out = &c->base;
+    return SQLITE_OK;
+}
+static int each_close(sqlite3_vtab_cursor *vc) { EachCur *c = (EachCur *)vc; sqlite3_free(c->buf); sqlite3_free(c); return SQLITE_OK; }
+static int each_fail(sqlite3_vtab_cursor *vc, const char *msg) {
+    sqlite3_free(vc->pVtab->zErrMsg); vc->pVtab->zErrMsg = sqlite3_mprintf("%s", msg);
+    return SQLITE_ERROR;
+}
+static int each_filter(sqlite3_vtab_cursor *vc, int num, const char *str, int argc, sqlite3_value **argv) {
+    EachCur *c = (EachCur *)vc;
+    EachTab *t = (EachTab *)vc->pVtab;
+    int ty, b, sub;
+    (void)str;
+    sqlite3_free(c->buf); c->buf = NULL; c->n = c->i = c->kind = 0;
+    if (num != 1 || argc < 1) return SQLITE_OK;
+    ty = sqlite3_value_type(argv[0]);
+    if (ty == SQLITE_NULL) return SQLITE_OK;                 /* no vector: no rows */
+    if (ty == SQLITE_TEXT) {                                 /* text like [1.0, 2.0]: read by vec_f32() */
+        sqlite3_stmt *st = NULL;
+        int rc = sqlite3_prepare_v2(t->db, "SELECT vec_f32(?1)", -1, &st, NULL);
+        if (rc == SQLITE_OK) { sqlite3_bind_value(st, 1, argv[0]); rc = sqlite3_step(st); }
+        if (rc == SQLITE_ROW) {
+            b = sqlite3_column_bytes(st, 0);
+            c->buf = b > 0 ? sqlite3_malloc(b) : NULL;
+            if (c->buf) { memcpy(c->buf, sqlite3_column_blob(st, 0), (size_t)b); c->n = b / 4; }
+            sqlite3_finalize(st);
+            return b > 0 && !c->buf ? SQLITE_NOMEM : SQLITE_OK;
+        }
+        each_fail(vc, sqlite3_errmsg(t->db));
+        sqlite3_finalize(st);
+        return SQLITE_ERROR;
+    }
+    if (ty != SQLITE_BLOB) return each_fail(vc, "kcivec: a vector must be a blob or text like [1.0, 2.0, ...]");
+    b = sqlite3_value_bytes(argv[0]); sub = (int)sqlite3_value_subtype(argv[0]);
+    if (b <= 0) return each_fail(vc, "kcivec: an empty vector");
+    if (sub != SUB_BIT && sub != SUB_I8 && b % 4) return each_fail(vc, "kcivec: a float32 vector blob has a length that is a multiple of 4");
+    c->buf = sqlite3_malloc(b);
+    if (!c->buf) return SQLITE_NOMEM;
+    memcpy(c->buf, sqlite3_value_blob(argv[0]), (size_t)b);
+    c->kind = sub == SUB_I8 ? 1 : sub == SUB_BIT ? 2 : 0;
+    c->n = c->kind == 1 ? b : c->kind == 2 ? b * 8 : b / 4;
+    return SQLITE_OK;
+}
+static int each_next(sqlite3_vtab_cursor *vc) { ((EachCur *)vc)->i++; return SQLITE_OK; }
+static int each_eof(sqlite3_vtab_cursor *vc) { EachCur *c = (EachCur *)vc; return c->i >= c->n; }
+static int each_column(sqlite3_vtab_cursor *vc, sqlite3_context *ctx, int col) {
+    EachCur *c = (EachCur *)vc;
+    if (col != 0) { sqlite3_result_null(ctx); return SQLITE_OK; }
+    if (c->kind == 1) sqlite3_result_int(ctx, (signed char)c->buf[c->i]);
+    else if (c->kind == 2) sqlite3_result_int(ctx, c->buf[c->i >> 3] >> (c->i & 7) & 1);
+    else { float f; memcpy(&f, c->buf + (size_t)c->i * 4, 4); sqlite3_result_double(ctx, (double)f); }
+    return SQLITE_OK;
+}
+static int each_rowid(sqlite3_vtab_cursor *vc, sqlite3_int64 *out) { *out = ((EachCur *)vc)->i; return SQLITE_OK; }
+static sqlite3_module vec_each_module = {
+    0, NULL, each_connect, each_best_index, each_disconnect, NULL, each_open, each_close, each_filter, each_next, each_eof, each_column, each_rowid,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+};
+
 static sqlite3_module kcivec_search_module = {
     0, NULL, o_connect, o_best, o_disconnect, o_disconnect, o_open, o_close, o_filter, o_next, o_eof, o_column, o_rowid,
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
@@ -3267,6 +3443,8 @@ int sqlite3_kcivec_init(sqlite3 *db, char **err, const sqlite3_api_routines *api
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "vec_quantize_binary", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_RESULT_SUBTYPE, NULL, fn_quantize_bin, NULL, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "vec_distance_hamming", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, fn_hamming, NULL, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "vec_length", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, fn_length, NULL, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "vec_type", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, fn_type, NULL, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_create_module_v2(db, "vec_each", &vec_each_module, NULL, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "vec_to_json", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, fn_to_json, NULL, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "vec_normalize", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, fn_normalize, NULL, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_create_function(db, "vec_distance_l2", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, fn_distance, NULL, NULL);

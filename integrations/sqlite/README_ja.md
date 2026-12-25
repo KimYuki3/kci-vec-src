@@ -2,7 +2,7 @@
 
 SQLite の中でベクトル検索をする拡張です。[KCI-Vec](../../README_ja.md) の上に作ってあり、[sqlite-vec](https://github.com/asg017/sqlite-vec) と同じ形の SQL で使えます。
 
-試験版 (0.1.0a4) です。ファイルの形と SQL は、まだ変わることがあります。
+試験版 (0.1.0a5) です。ファイルの形と SQL は、まだ変わることがあります。
 
 [English](README.md)
 

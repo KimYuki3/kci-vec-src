@@ -2,7 +2,7 @@
 
 Vector search inside SQLite. A loadable extension built on [KCI-Vec](../../README.md) that takes the SQL of [sqlite-vec](https://github.com/asg017/sqlite-vec).
 
-Alpha (0.1.0a4). The file format and the SQL may still change.
+Alpha (0.1.0a5). The file format and the SQL may still change.
 
 [日本語](README_ja.md)
 

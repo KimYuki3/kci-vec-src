@@ -130,7 +130,6 @@ check("refused: int8 against float32, 300 in vec_int8, vec_f32 / vec_normalize o
       refused(c3, "select vec_distance_l2(vec_int8('[1,2,3,4]'), '[1,2,3,4]')") and refused(c3, "select vec_int8('[300]')") and refused(c3, "select vec_int8('[1.5]')")
       and refused(c3, "select vec_f32(vec_int8('[1,2,3,4]'))") and refused(c3, "select vec_normalize(vec_int8('[1,2,3,4]'))")
       and refused(c3, "select vec_quantize_int8('[0.5]', 'minmax')"))
-# vec_add / vec_sub of two int8 vectors answer an int8 vector; a sum that cannot be stored is refused
 check("vec_add / vec_sub of int8 vectors stay int8; 127 + 1, -128 - 1, 3e38 + 3e38, int8 with float32 and bit vectors are refused",
       one("select vec_to_json(vec_add(vec_int8('[1,2,3,4]'), vec_int8('[1,2,3,123]')))") == "[2,4,6,127]"
       and one("select vec_to_json(vec_sub(vec_int8('[1,-100]'), vec_int8('[3,28]')))") == "[-2,-128]"
@@ -140,7 +139,6 @@ check("vec_add / vec_sub of int8 vectors stay int8; 127 + 1, -128 - 1, 3e38 + 3e
       and refused(c3, "select vec_add(vec_int8('[127]'), vec_int8('[1]'))") and refused(c3, "select vec_sub(vec_int8('[-128]'), vec_int8('[1]'))")
       and refused(c3, "select vec_add(vec_f32('[3e38]'), vec_f32('[3e38]'))") and refused(c3, "select vec_add(vec_int8('[1]'), '[1]')")
       and refused(c3, "select vec_add(vec_bit(x'0f'), vec_bit(x'0f'))"))
-# IS / IS NOT with a value are applied before the search
 c3.execute("create virtual table isv using kcivec(embedding float[2], hidden integer, name text)")
 with c3: c3.executemany("insert into isv(rowid, embedding, hidden, name) values (?,?,?,?)", [(i, "[%d, 0]" % i, None if i == 7 else i % 2, None if i == 4 else "n%d" % i) for i in range(1, 13)])
 isq = lambda w, a=(): [r[0] for r in c3.execute("select rowid from isv where embedding match '[0, 0]' and k = 3 and " + w, a)]
@@ -220,5 +218,67 @@ check("refused: Hamming of float32 vectors, L2 of bit vectors, vec_quantize_bina
       and refused(c3, "select vec_slice(vec_bit(x'0102'), 0, 8)") and refused(c3, "select vec_f32(vec_bit(x'01'))") and refused(c3, "select vec_bit('[1,0]')"))
 c3.execute("select kcivec_as_vec0()"); c3.execute("create virtual table zb using vec0(embedding bit[8])"); c3.execute("insert into zb(rowid, embedding) values (1, vec_bit(x'0f')), (2, vec_bit(x'f0'))")
 check("USING vec0(embedding bit[8])", c3.execute("select rowid, distance from zb where embedding match vec_bit(x'0e') and k = 2").fetchall() == [(1, 1.0), (2, 7.0)]); c3.close()
+import re
+c4 = con(); c4.create_function("regexp", 2, lambda p, x: x is not None and re.search(p, x) is not None)
+c4.execute("create virtual table tk using kcivec(id text primary key, embedding float[2], name text, day text)")
+with c4: c4.executemany("insert into tk(id, embedding, name, day) values (?,?,?,?)", [("k%02d" % i, "[%d, 0]" % i, "n%d" % i, "2026-01-%02d" % (20 - i)) for i in range(1, 13)])
+tq = lambda w, a=(): [r[0] for r in c4.execute("select id from tk where embedding match '[0, 0]' and " + w, a)]
+check("text key: IN (...), =, !=, >, LIKE and GLOB give the k nearest among the rows that pass",
+      tq("k = 2 and id in ('k09', 'k05', 'k03')") == ["k03", "k05"] and tq("k = 2 and id = ?", ("k07",)) == ["k07"] and tq("k = 2 and id != 'k01'") == ["k02", "k03"]
+      and tq("k = 2 and id > 'k10'") == ["k11", "k12"] and tq("k = 3 and id like 'k1%'") == ["k10", "k11", "k12"] and tq("k = 2 and id glob 'k0[89]'") == ["k08", "k09"]
+      and tq("k = 2 and id in ('k09', 'k05', 'k03') and name != 'n3'") == ["k05", "k09"] and tq("k = 2 and id in ('zz')") == [])
+check("REGEXP on another column: the 3 nearest that match (the application's regexp function)", tq("k = 3 and name regexp '[246]$'") == ["k02", "k04", "k06"])
+check("k = 3 ... ORDER BY day LIMIT 2 sorts the 3 nearest; without k, the 2 first days of the whole table",
+      tq("k = 3 order by day limit 2") == ["k03", "k02"] and tq("1 order by day limit 2") == ["k12", "k11"] and tq("1 order by distance limit 2") == ["k01", "k02"] and tq("k = 5 limit 2") == ["k01", "k02"])
+def metric(m):
+    c5 = con()
+    try:
+        c5.execute("create virtual table mt using kcivec(embedding float[2] distance_metric=%s)" % m); c5.execute("insert into mt(rowid, embedding) values (1, '[3,4]'), (2, '[0,6]')")
+        return [round(r[0], 4) for r in c5.execute("select distance from mt where embedding match '[0,1]' and k = 2 order by rowid")]
+    except sqlite3.Error: return None
+    finally: c5.close()
+check("distance_metric in either case; L1 and unknown names are refused (before: an L2 column without a word)",
+      metric("cosine") == metric("COSINE") == metric("Cosine") == [0.2, 0.0] and metric("L2") == metric("l2") == [4.2426, 5.0] and metric("L1") is None and metric("manhattan") is None and metric("cosine2") is None and metric("hamming") is None)
+check("vec_type", [c4.execute("select vec_type(%s)" % e).fetchone()[0] for e in ("vec_f32('[1]')", "vec_int8('[1]')", "vec_bit(x'ff')", "'[1,2]'", "x'00000000'")] == ["float32", "int8", "bit", "float32", "float32"] and refused(c4, "select vec_type(5)"))
+check("vec_each: one row for each number; no row for NULL and for a table without rows",
+      c4.execute("select rowid, value from vec_each('[1.5,2,3]')").fetchall() == [(0, 1.5), (1, 2.0), (2, 3.0)] and c4.execute("select rowid, value from vec_each(vec_int8('[1,-2,3]'))").fetchall() == [(0, 1), (1, -2), (2, 3)]
+      and [r[0] for r in c4.execute("select value from vec_each(vec_bit(x'05'))")] == [1, 0, 1, 0, 0, 0, 0, 0] and c4.execute("select count(*) from vec_each(NULL)").fetchone()[0] == 0
+      and c4.execute("select count(*) from tk, vec_each(tk.embedding) where tk.id = 'k01'").fetchone()[0] == 2 and c4.execute("select count(*) from tk, vec_each(tk.embedding) where tk.id = 'zz'").fetchone()[0] == 0
+      and c4.execute("select sum(value) from tk, vec_each(tk.embedding)").fetchone()[0] == 78.0 and refused(c4, "select * from vec_each(5)") and refused(c4, "select * from vec_each(x'0000')"))
+c4.close()
+d6 = tempfile.mkdtemp(); p6 = os.path.join(d6, "g.db"); c6 = con(p6); G = rng.standard_normal((3000, 64)).astype(np.float32); GQ = rng.standard_normal((6, 64)).astype(np.float32)
+c6.execute("create virtual table g using kcivec(embedding float[64] distance_metric=L2, tag integer)")
+def gput(c, ids):
+    c.execute("begin"); c.executemany("insert into g(rowid, embedding, tag) values (?,?,?)", [(int(i), G[i % 3000].tobytes(), int(i) % 7) for i in ids]); c.execute("commit")
+def gright(c, live, cond="", keep=lambda i: True):
+    ids = np.array(sorted(i for i in live if keep(i)))
+    for q in GQ:
+        got = c.execute("select rowid, distance from g where embedding match ? and k = 10 " + cond, (q.tobytes(),)).fetchall()
+        dd = np.sqrt(((G[ids % 3000].astype(np.float64) - q) ** 2).sum(1)); o = np.argsort(dd, kind="stable")[:10]
+        if len(got) != len(o) or not np.allclose([g[1] for g in got], dd[o], rtol=1e-4, atol=1e-4): return False
+    return True
+gsz = lambda: os.path.getsize(p6) // 1024
+gput(c6, range(1, 3001)); full = gsz(); other = con(p6); ok6 = gright(other, set(range(1, 3001)))
+c6.execute("begin"); c6.execute("delete from g"); c6.execute("rollback"); ok6 = ok6 and gright(c6, set(range(1, 3001))) and c6.execute("select count(*) from g_chunks").fetchone()[0] > 5
+c6.execute("delete from g"); c6.execute("vacuum")
+check("every row deleted, then VACUUM: the file is small again (%d KB -> %d KB); a rollback of the delete keeps all" % (full, gsz()), ok6 and gsz() < 100 and c6.execute("select count(*) from g_chunks").fetchone()[0] == 0
+      and c6.execute("select count(*) from g_free").fetchone()[0] == 0 and c6.execute("select count(*) from g where embedding match ? and k = 3", (GQ[0].tobytes(),)).fetchone()[0] == 0)
+gput(c6, range(1, 3001)); live = set(range(1, 3001))
+check("filled again after that: every answer right, here and on a connection that was open all along", gright(c6, live) and gright(other, live) and abs(gsz() - full) < 100)
+c6.execute("delete from g where rowid > 300"); live = set(range(1, 301)); c6.execute("vacuum"); part = gsz()
+check("9 of 10 deleted, then VACUUM: %d KB -> %d KB, answers right (also with a condition, also on the other connection)" % (full, part),
+      part < full // 3 and gright(c6, live) and gright(other, live) and gright(c6, live, "and tag = 3", lambda i: i % 7 == 3))
+nxt = 5000
+for rnd_ in range(12):                                       # deletes in stretches and scattered, inserts between, a commit each: places are taken again, chunks go and come
+    lv = sorted(live); kill = set(lv[(rnd_ * 97) % max(1, len(lv) - 400):][:350]) | set(int(x) for x in rng.choice(lv, min(40, len(lv)), replace=False))
+    c6.execute("begin"); c6.executemany("delete from g where rowid = ?", [(i,) for i in kill]); c6.execute("commit"); live -= kill
+    new_ = list(range(nxt, nxt + (500 if rnd_ % 3 else 60))); nxt += 600; gput(c6, new_); live |= set(new_)
+    if not (gright(c6, live) and (rnd_ % 4 or gright(other, live))): check("deletes and inserts in turn, round %d" % rnd_, False)
+cnt = c6.execute("select count(*) from g").fetchone()[0]; slots = c6.execute("select count(*) from g_chunks").fetchone()[0] * (65536 // 256); fr = c6.execute("select count(*) from g_free").fetchone()[0]
+c6.close(); other.close(); c6 = con(p6)
+check("12 rounds of deletes and inserts: answers right all along and after opening again; every place is a row, free, or not used yet (%d rows, %d free, %d places)" % (cnt, fr, slots),
+      cnt == len(live) and gright(c6, live) and gright(c6, live, "and tag in (1, 2)", lambda i: i % 7 in (1, 2)) and cnt + fr <= slots and slots - cnt - fr < 65536 // 256
+      and c6.execute("select count(*) from g_free where c not in (select id from g_chunks)").fetchone()[0] == 0 and c6.execute("pragma integrity_check").fetchone()[0] == "ok")
+c6.close(); shutil.rmtree(d6, ignore_errors=True)
 c.close(); shutil.rmtree(d, ignore_errors=True)
 print("ALL OK (%d checks, %d x %d)" % (nchk, N, D))

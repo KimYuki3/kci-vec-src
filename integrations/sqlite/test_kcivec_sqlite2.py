@@ -70,8 +70,9 @@ check("and after its delete it is gone, the rest as before", ask(c, Q[8], 1) != 
 nch = c.execute("select count(*) from v_chunks").fetchone()[0]
 with c: c.execute("delete from v where rowid between 101 and 600")
 with c: c.executemany("insert into v(rowid, embedding, lang, year, note) values (?,?,?,?,?)", ((i + 1, X[i].tobytes(), LANG[i], YEAR[i], NOTE[i]) for i in range(100, 600)))
-check("500 rows deleted and put back: their places are used again (no new chunk), the answers as before",
-      c.execute("select count(*) from v_chunks").fetchone()[0] == nch and c.execute("select count(*) from v_free").fetchone()[0] == 1 and [ask(c, q) for i, q in enumerate(Q) if i != 5] == [x for i, x in enumerate(a) if i != 5])
+nch2 = c.execute("select count(*) from v_chunks").fetchone()[0]; nfr2 = c.execute("select count(*) from v_free").fetchone()[0]
+check("500 rows deleted and put back: no more chunks than before (%d, now %d; %d places free), the answers as before" % (nch, nch2, nfr2),
+      nch2 <= nch and nfr2 <= 1 and [ask(c, q) for i, q in enumerate(Q) if i != 5] == [x for i, x in enumerate(a) if i != 5])
 t = time.time(); ask(c, Q[0]); t1 = time.time() - t
 with c: c.execute("update v set year = year where rowid = 7"); c.execute("delete from v where rowid = ?", (N + 1,)); c.execute("insert into v(rowid, embedding) values (?,?)", (N + 1, Q[5].tobytes()))
 t = time.time(); r = ask(c, Q[5], 1); t2 = time.time() - t

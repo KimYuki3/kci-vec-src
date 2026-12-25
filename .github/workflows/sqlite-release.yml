@@ -3,7 +3,7 @@
 # environments and tried; and (only when asked) the wheels are published to PyPI by Trusted Publishing, which also
 # attaches provenance (where and from which commit each file was built).
 #   gh workflow run sqlite-release.yml --ref main                                 build and test only
-#   gh workflow run sqlite-release.yml --ref sqlite-v0.1.0a4 -f publish=true      ... then publish to PyPI
+#   gh workflow run sqlite-release.yml --ref sqlite-v0.1.0a5 -f publish=true      ... then publish to PyPI
 # The npm package is not published from here: it is the artifact "node-package" (npm publish <the .tgz> --tag alpha).
 # Linux libraries are built in the manylinux_2_28 images (glibc 2.28: RHEL 8, Ubuntu 20.04 and later).
 name: sqlite-release
