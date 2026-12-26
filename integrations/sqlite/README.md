@@ -216,6 +216,26 @@ Five modules come with the Python package (from 0.1.0a3; the source is in [`pyth
 
 Both stores filter on metadata before the search, so the answer is the k nearest among the texts that pass. `forget=True` leaves nothing of a deleted text in any file, and `key="..."` encrypts the saved index file.
 
+### LangChain
+
+`pip install --pre "sqlite-kcivec[langchain]"`. `embedding` is any LangChain `Embeddings` object.
+
+```python
+from sqlite_kcivec.langchain import SQLiteKcivec
+
+store = SQLiteKcivec.from_texts(["red apples", "green tea"], embedding,          # texts, metadata and vectors go into my.db
+                                metadatas=[{"kind": "fruit"}, {"kind": "drink"}], ids=["a", "b"],
+                                table="docs", db_file="my.db")
+store.similarity_search("something to drink", k=1)
+store.similarity_search("apples", k=3, filter={"kind": "fruit"})
+store.delete(["a"])
+retriever = store.as_retriever(search_kwargs={"k": 4})
+```
+
+`similarity_search_with_score`, `similarity_search_by_vector`, `max_marginal_relevance_search`, `get_by_ids` and the async methods are there too. The store passes LangChain's standard tests for vector stores (`langchain-tests`, 25 tests; [`python/test_langchain_standard.py`](python/test_langchain_standard.py)).
+
+### Photos and videos
+
 ```python
 from sqlite_kcivec.photos import PhotoIndex
 px = PhotoIndex("photos.db")

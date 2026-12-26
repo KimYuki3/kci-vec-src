@@ -216,6 +216,26 @@ Python の包みに、5 つのモジュールが入っています (0.1.0a3 か�
 
 2 つのストアは、メタデータの条件で絞ってから探します。答えは、条件を通った文章の中で近い順の k 件です。`forget=True` で、消した文章はどのファイルにも残りません。`key="..."` で、保存した索引のファイルを暗号化します。
 
+### LangChain
+
+`pip install --pre "sqlite-kcivec[langchain]"`。`embedding` は LangChain の `Embeddings` なら何でも使えます。
+
+```python
+from sqlite_kcivec.langchain import SQLiteKcivec
+
+store = SQLiteKcivec.from_texts(["red apples", "green tea"], embedding,          # 文章・メタデータ・ベクトルは my.db に入る
+                                metadatas=[{"kind": "fruit"}, {"kind": "drink"}], ids=["a", "b"],
+                                table="docs", db_file="my.db")
+store.similarity_search("something to drink", k=1)
+store.similarity_search("apples", k=3, filter={"kind": "fruit"})
+store.delete(["a"])
+retriever = store.as_retriever(search_kwargs={"k": 4})
+```
+
+`similarity_search_with_score`、`similarity_search_by_vector`、`max_marginal_relevance_search`、`get_by_ids`、非同期のメソッドもあります。LangChain が配っているベクトルストアの標準の試験 (`langchain-tests`、25 項目) を通っています ([`python/test_langchain_standard.py`](python/test_langchain_standard.py))。
+
+### 写真と動画
+
 ```python
 from sqlite_kcivec.photos import PhotoIndex
 px = PhotoIndex("photos.db")
