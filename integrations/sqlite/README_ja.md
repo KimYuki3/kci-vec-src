@@ -15,9 +15,9 @@ npm install sqlite-kcivec@alpha        # Node.js
 
 同じ SQL を、sqlite-vec と sqlite-kcivec の両方で流した結果です。
 
-**sqlite-vec の GitHub の報告にある場面。** 41 の場面のうち、26 は sqlite-vec 0.1.9 が断るか、違う答えを返しました。sqlite-kcivec では 26 とも通ります。そのうち 23 は 0.1.10-alpha.4 でも変わりません。残りの場面は 3 つとも同じ結果でした (1 つは動かせませんでした)。
+**sqlite-vec の GitHub の報告にある場面。** 78 の場面のうち、32 は sqlite-vec 0.1.9 が断るか、違う答えを返しました。sqlite-kcivec では 32 とも通ります。そのうち 29 は 0.1.10-alpha.4 でも変わりません。残りの場面は、1 つ (L1 距離の列、[無いもの](#無いもの)) を除いて差がありませんでした (1 つは動かせませんでした)。
 
-![sqlite-vec でできなかった 26 の場面](img/what_works_ja.png)
+![sqlite-vec でできなかった 32 の場面](img/what_works_ja.png)
 
 **時間と大きさ。** 768 次元を 10 万件 (Nomic の埋め込み)、近い 10 件、L2 距離。
 
@@ -93,7 +93,7 @@ insert into docs2(rowid, embedding) select rowid, embedding from docs;
 
 **表**
 
-- ベクトルの列を 1 つから 4 つ: `name float[N]`、`name int8[N]`、`name bit[N]` (N は 8 の倍数)。種類・長さ・距離は列ごとに決められ、ほかの列と好きな順に並べられます。
+- ベクトルの列を 1 つから 4 つ: `name float[N]`、`name int8[N]`、`name bit[N]` (N は 8 の倍数)。長さは 20,000 次元でも作れます (sqlite-vec の上限は 8,192)。種類・長さ・距離は列ごとに決められ、ほかの列と好きな順に並べられます。
 - その前に、必要なら `id integer primary key` か `id text primary key`。
 - ほかの列 (`text`、`integer`、`float` など) を 16 個まで。
 - 距離: 既定は L2。`float[N] distance_metric=cosine` でコサイン距離。`bit[N]` はハミング距離 (違うビットの数)。
@@ -102,8 +102,8 @@ insert into docs2(rowid, embedding) select rowid, embedding from docs;
 
 - `where embedding match ? and k = 10`、または `where embedding match ? order by distance limit 10`。
 - ベクトルの列が複数ある表では、`match` の左に書いた列で探します。
-- ほかの列の条件 (`=`、`<`、`in`、`like`、`glob`、`is null`、`is ?`、`is not ?` など) と `rowid in (...)` は、探す前に当てはめます。返るのは、条件に合う行の中で近い k 件です。
-- ほかの表との JOIN、`offset`。
+- ほかの列の条件 (`=`、`<`、`in`、`like`、`glob`、`regexp`、`is null`、`is ?`、`is not ?` など) と `rowid in (...)` は、探す前に当てはめます。返るのは、条件に合う行の中で近い k 件です。
+- ほかの表との JOIN、`offset`。`k = 10` のあとに `order by ほかの列 limit 5` と書くと、近い 10 件をその列で並べて 5 件返します。
 - 既定の検索は正確です (取りこぼしなし)。
 
 **書き込み**
@@ -111,10 +111,11 @@ insert into docs2(rowid, embedding) select rowid, embedding from docs;
 - `insert`、`update`、`delete`、`insert or replace`、`insert or ignore`、トランザクション、SAVEPOINT、ROLLBACK。
 - ベクトルは、float32 の blob、文字 `'[0.1, 0.2, ...]'`、または `vec_f32(?)`・`vec_int8(?)`・`vec_bit(?)` で渡します。
 - `alter table ... rename to`、`drop table`。
+- 行を消すと、その場所はあとの追加が使います。まとまって空いた分はデータベースに返り、`vacuum` でファイルが小さくなります。
 
 **関数**
 
-`vec_f32`、`vec_int8`、`vec_bit`、`vec_length`、`vec_to_json`、`vec_normalize`、`vec_slice`、`vec_add`、`vec_sub`、`vec_quantize_int8`、`vec_quantize_binary`、`vec_distance_l2`、`vec_distance_cosine`、`vec_distance_l1`、`vec_distance_hamming`、`vec_version`、`kcivec_version`。
+`vec_f32`、`vec_int8`、`vec_bit`、`vec_length`、`vec_to_json`、`vec_normalize`、`vec_slice`、`vec_type`、`vec_each`、`vec_add`、`vec_sub`、`vec_quantize_int8`、`vec_quantize_binary`、`vec_distance_l2`、`vec_distance_cosine`、`vec_distance_l1`、`vec_distance_hamming`、`vec_version`、`kcivec_version`。
 
 **命令**
 
@@ -248,7 +249,7 @@ for m in vx.same("C:/Downloads/clip.mp4"):     # clip.mp4 の最初の 1 分を�
 ## 無いもの
 
 - 1 つの表に 5 つ以上のベクトルの列。
-- `vec_each` など、sqlite-vec の表の形の関数。
+- L1 距離の列 (`distance_metric=l1`)。関数の `vec_distance_l1` はあります。
 - `indexed by rescore(...)` と `diskann(...)`。
 - スマホとブラウザ。
 

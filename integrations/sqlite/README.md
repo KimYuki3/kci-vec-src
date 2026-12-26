@@ -15,9 +15,9 @@ npm install sqlite-kcivec@alpha        # Node.js
 
 The same SQL, run on sqlite-vec and on sqlite-kcivec.
 
-**Cases from sqlite-vec's GitHub issues.** Of 41 cases, in 26 sqlite-vec 0.1.9 refused the SQL or gave a different answer. All 26 work here; 23 of them are unchanged in 0.1.10-alpha.4. The other cases gave the same result in all three (one could not be run).
+**Cases from sqlite-vec's GitHub issues.** Of 78 cases, in 32 sqlite-vec 0.1.9 refused the SQL or gave a different answer. All 32 work here; 29 of them are unchanged in 0.1.10-alpha.4. The other cases showed no difference, except one (a column with L1 distance, see [Not there](#not-there)); one could not be run.
 
-![26 cases that did not work in sqlite-vec](img/what_works_en.png)
+![32 cases that did not work in sqlite-vec](img/what_works_en.png)
 
 **Time and size.** 100,000 rows of 768 dimensions (Nomic embeddings), the 10 nearest, L2.
 
@@ -93,7 +93,7 @@ insert into docs2(rowid, embedding) select rowid, embedding from docs;
 
 **Tables**
 
-- One to four vector columns: `name float[N]`, `name int8[N]`, `name bit[N]` (N a multiple of 8). Each has its own kind, length and distance, and they can stand anywhere among the other columns.
+- One to four vector columns: `name float[N]`, `name int8[N]`, `name bit[N]` (N a multiple of 8). A length of 20,000 works (the cap in sqlite-vec is 8,192). Each has its own kind, length and distance, and they can stand anywhere among the other columns.
 - Before them, optionally, `id integer primary key` or `id text primary key`.
 - Up to 16 other columns (`text`, `integer`, `float`, ...).
 - Distance: L2 by default; `float[N] distance_metric=cosine` for cosine distance; Hamming distance for `bit[N]`.
@@ -102,8 +102,8 @@ insert into docs2(rowid, embedding) select rowid, embedding from docs;
 
 - `where embedding match ? and k = 10`, or `where embedding match ? order by distance limit 10`.
 - In a table with several vector columns, the column to search is the one left of `match`.
-- Conditions on the other columns (`=`, `<`, `in`, `like`, `glob`, `is null`, `is ?`, `is not ?`, ...) and `rowid in (...)` are applied before the search: the result is the k nearest among the rows that pass.
-- Joins with other tables, `offset`.
+- Conditions on the other columns (`=`, `<`, `in`, `like`, `glob`, `regexp`, `is null`, `is ?`, `is not ?`, ...) and `rowid in (...)` are applied before the search: the result is the k nearest among the rows that pass.
+- Joins with other tables, `offset`. After `k = 10`, `order by another_column limit 5` sorts the 10 nearest by that column and returns 5.
 - The search is exact by default.
 
 **Writes**
@@ -111,10 +111,11 @@ insert into docs2(rowid, embedding) select rowid, embedding from docs;
 - `insert`, `update`, `delete`, `insert or replace`, `insert or ignore`, transactions, savepoints and rollback.
 - A vector is given as a float32 blob, as text `'[0.1, 0.2, ...]'`, or through `vec_f32(?)`, `vec_int8(?)`, `vec_bit(?)`.
 - `alter table ... rename to`, `drop table`.
+- The place of a deleted row is used by later inserts. Space that is freed in bulk goes back to the database, and `vacuum` makes the file smaller.
 
 **Functions**
 
-`vec_f32`, `vec_int8`, `vec_bit`, `vec_length`, `vec_to_json`, `vec_normalize`, `vec_slice`, `vec_add`, `vec_sub`, `vec_quantize_int8`, `vec_quantize_binary`, `vec_distance_l2`, `vec_distance_cosine`, `vec_distance_l1`, `vec_distance_hamming`, `vec_version`, `kcivec_version`.
+`vec_f32`, `vec_int8`, `vec_bit`, `vec_length`, `vec_to_json`, `vec_normalize`, `vec_slice`, `vec_type`, `vec_each`, `vec_add`, `vec_sub`, `vec_quantize_int8`, `vec_quantize_binary`, `vec_distance_l2`, `vec_distance_cosine`, `vec_distance_l1`, `vec_distance_hamming`, `vec_version`, `kcivec_version`.
 
 **Commands**
 
@@ -248,7 +249,7 @@ The tests are `python/test_frameworks.py`, `python/test_photos.py` and `python/t
 ## Not there
 
 - More than four vector columns in a table.
-- `vec_each` and the other table functions of sqlite-vec.
+- A column with L1 distance (`distance_metric=l1`). The function `vec_distance_l1` is there.
 - `indexed by rescore(...)` and `diskann(...)`.
 - Phones and browsers.
 
