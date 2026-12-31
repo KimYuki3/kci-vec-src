@@ -218,6 +218,8 @@ Both stores filter on metadata before the search, so the answer is the k nearest
 
 ### LangChain
 
+Listed in the [LangChain docs](https://docs.langchain.com/oss/python/integrations/vectorstores) as `SQLiteKcivec`.
+
 `pip install --pre "sqlite-kcivec[langchain]"`. `embedding` is any LangChain `Embeddings` object.
 
 ```python

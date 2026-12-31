@@ -218,6 +218,8 @@ Python の包みに、5 つのモジュールが入っています (0.1.0a3 か�
 
 ### LangChain
 
+[LangChain の公式ドキュメントの一覧](https://docs.langchain.com/oss/python/integrations/vectorstores)に `SQLiteKcivec` として載っています。
+
 `pip install --pre "sqlite-kcivec[langchain]"`。`embedding` は LangChain の `Embeddings` なら何でも使えます。
 
 ```python
